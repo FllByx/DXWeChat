@@ -1,0 +1,460 @@
+package com.example.dx.infra
+
+import android.app.Activity
+import android.content.Context
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.Typeface
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.text.TextPaint
+import android.view.View
+import android.view.ViewGroup
+import android.widget.TextView
+import com.example.dx.anchor.ModuleAssetLoader
+import java.io.File
+import java.io.FileOutputStream
+import java.lang.reflect.Method
+import java.util.Collections
+import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
+
+object DxFontManager {
+    private const val TAG = "DxFont"
+    private const val OWNER_KEY = "infra_font_manager"
+    private const val TAG_KEY_ORIG_TF = 0x5A584654
+    private const val TAG_KEY_FONT_APPLIED = 0x5A584641
+
+    @Volatile private var appContext: Context? = null
+    @Volatile private var configRef: DxConfig? = null
+    @Volatile private var hooksInstalled: Boolean = false
+    @Volatile private var activeStyle: String = DxConfig.FONT_DEFAULT
+    @Volatile private var activeTypeface: Typeface? = null
+    @Volatile private var styledTypefaces: Array<Typeface?> = arrayOfNulls(4)
+
+    private val typefaceCache = ConcurrentHashMap<String, Typeface>()
+    private val trackedActivities: MutableSet<Activity> =
+        Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
+
+    data class SavedCustomFont(
+        val styleId: String,
+        val displayName: String,
+        val fileName: String,
+        val sizeKb: Long
+    )
+
+    private val centerOffsetCache = ConcurrentHashMap<Long, Float>(64)
+    private val topOffsetCache = ConcurrentHashMap<Long, Float>(64)
+    private val tmpBounds = ThreadLocal<Rect>()
+
+    fun visualCenterBaseline(paint: Paint, centerY: Float, sample: String = "中文Aa0"): Float {
+        val key = (System.identityHashCode(paint.typeface).toLong() shl 32) xor
+            (paint.textSize.toBits().toLong() and 0xFFFFFFFFL) xor
+            (sample.hashCode().toLong() * 0x9E3779B9L)
+        centerOffsetCache[key]?.let { return centerY + it }
+        val r = tmpBounds.get() ?: Rect().also { tmpBounds.set(it) }
+        paint.getTextBounds(sample, 0, sample.length, r)
+        val offset = if (r.height() > 0) -r.exactCenterY() else {
+            val fm = paint.fontMetrics
+            -(fm.ascent + fm.descent) * 0.5f
+        }
+        if (centerOffsetCache.size > 256) centerOffsetCache.clear()
+        centerOffsetCache[key] = offset
+        return centerY + offset
+    }
+
+    fun visualTopBaseline(paint: Paint, topY: Float, sample: String = "中文Aa0"): Float {
+        val key = (System.identityHashCode(paint.typeface).toLong() shl 32) xor
+            (paint.textSize.toBits().toLong() and 0xFFFFFFFFL) xor
+            (sample.hashCode().toLong() * 0x85EBCA6BL)
+        topOffsetCache[key]?.let { return topY + it }
+        val r = tmpBounds.get() ?: Rect().also { tmpBounds.set(it) }
+        paint.getTextBounds(sample, 0, sample.length, r)
+        val offset = if (r.height() > 0) -r.top.toFloat() else -paint.fontMetrics.ascent
+        if (topOffsetCache.size > 256) topOffsetCache.clear()
+        topOffsetCache[key] = offset
+        return topY + offset
+    }
+
+    fun visualTextHeight(paint: Paint, sample: String = "中文Aa0"): Float {
+        val r = tmpBounds.get() ?: Rect().also { tmpBounds.set(it) }
+        paint.getTextBounds(sample, 0, sample.length, r)
+        return if (r.height() > 0) r.height().toFloat() else (paint.fontMetrics.descent - paint.fontMetrics.ascent)
+    }
+
+    private val inFontApply = object : ThreadLocal<Boolean>() {
+        override fun initialValue(): Boolean = false
+    }
+
+    @Volatile private var nmGetPaintMethod: Method? = null
+    @Volatile private var neatGetPaintMethod: Method? = null
+
+    private object NullTypefaceSentinel
+
+    fun install(
+        context: Context,
+        @Suppress("UNUSED_PARAMETER") loader: ModuleAssetLoader,
+        config: DxConfig,
+        hooker: DxHooker
+    ) {
+        appContext = context.applicationContext ?: context
+        configRef = config
+        reloadActiveFont(config.getAppFontStyle())
+
+        if (hooksInstalled) return
+        hooksInstalled = true
+        hooker.registerOwnerResetCallback(OWNER_KEY) { hooksInstalled = false }
+
+        try {
+            val setTf2 = TextView::class.java.getDeclaredMethod(
+                "setTypeface",
+                Typeface::class.java,
+                Int::class.javaPrimitiveType
+            )
+            setTf2.isAccessible = true
+            hooker.hook(OWNER_KEY, "dx.font.textview-set-tf2", setTf2) { chain ->
+                val custom = activeTypeface
+                if (custom != null && inFontApply.get() != true) {
+                    val tv = chain.thisObject as? TextView
+                    val orig = chain.args.getOrNull(0) as? Typeface
+                    val style = (chain.args.getOrNull(1) as? Number)?.toInt() ?: Typeface.NORMAL
+                    if (tv != null && tv.getTag(TAG_KEY_ORIG_TF) == null) {
+                        tv.setTag(TAG_KEY_ORIG_TF, orig ?: NullTypefaceSentinel)
+                    }
+                    inFontApply.set(true)
+                    try {
+                        val styled = styledTypefaces[style and 3] ?: custom
+                        return@hook chain.proceed(arrayOf<Any?>(styled, style))
+                    } finally {
+                        inFontApply.set(false)
+                    }
+                }
+                chain.proceed()
+            }
+        } catch (t: Throwable) {
+            DxLog.w(TAG, "TextView.setTypeface(tf, style) hook skipped: ${t.message}")
+        }
+
+        try {
+            val setTf1 = TextView::class.java.getDeclaredMethod("setTypeface", Typeface::class.java)
+            setTf1.isAccessible = true
+            hooker.hook(OWNER_KEY, "dx.font.textview-set-tf1", setTf1) { chain ->
+                val custom = activeTypeface
+                if (custom != null && inFontApply.get() != true) {
+                    val tv = chain.thisObject as? TextView
+                    val orig = chain.args.getOrNull(0) as? Typeface
+                    if (tv != null && tv.getTag(TAG_KEY_ORIG_TF) == null) {
+                        tv.setTag(TAG_KEY_ORIG_TF, orig ?: NullTypefaceSentinel)
+                    }
+                    inFontApply.set(true)
+                    try {
+                        val origStyle = orig?.style ?: Typeface.NORMAL
+                        val styled = styledTypefaces[origStyle and 3] ?: custom
+                        return@hook chain.proceed(arrayOf<Any?>(styled))
+                    } finally {
+                        inFontApply.set(false)
+                    }
+                }
+                chain.proceed()
+            }
+        } catch (t: Throwable) {
+            DxLog.w(TAG, "TextView.setTypeface(tf) hook skipped: ${t.message}")
+        }
+
+        try {
+            DxActivityLifecycleHub.ensureInstalled(hooker)
+            DxActivityLifecycleHub.registerOnResume(
+                id = "infra.font_manager",
+                priority = DxActivityLifecycleHub.PRIORITY_THEME
+            ) { act ->
+                if (act.javaClass.name.startsWith("com.tencent.mm.")) {
+                    trackedActivities.add(act)
+                    if (activeTypeface != null) {
+                        act.window?.decorView?.post {
+                            try {
+                                if (!act.isFinishing && !act.isDestroyed) {
+                                    act.window?.decorView?.let { applyToViewTree(it) }
+                                }
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            DxLog.w(TAG, "Activity.onResume font hook skipped: ${t.message}")
+        }
+
+        DxLog.i(TAG, "DxFontManager installed (activeStyle=$activeStyle, customLoaded=${activeTypeface != null})")
+    }
+
+    fun currentStyle(): String = activeStyle
+
+    fun currentTypeface(): Typeface? = activeTypeface
+
+    fun styleDisplayName(style: String): String = when {
+        style.startsWith(DxConfig.FONT_CUSTOM_PREFIX) -> {
+            val fn = style.removePrefix(DxConfig.FONT_CUSTOM_PREFIX)
+            fn.substringBeforeLast('.').ifBlank { fn }
+        }
+        else -> "系统默认"
+    }
+
+    private fun permanentFontDir(ctx: Context): File =
+        File(ctx.filesDir, "dx_fonts").apply { mkdirs() }
+
+    private fun customFontsDir(ctx: Context): File =
+        File(permanentFontDir(ctx), "custom").apply { mkdirs() }
+
+    fun listSavedCustomFonts(ctx: Context? = appContext): List<SavedCustomFont> {
+        val c = ctx ?: return emptyList()
+        val dir = customFontsDir(c)
+        val files = dir.listFiles()?.filter {
+            it.isFile && it.length() > 1024L &&
+                (it.name.endsWith(".ttf", true) || it.name.endsWith(".otf", true) || it.name.endsWith(".ttc", true))
+        }?.sortedBy { it.name.lowercase() } ?: return emptyList()
+        return files.map { f ->
+            SavedCustomFont(
+                styleId = DxConfig.FONT_CUSTOM_PREFIX + f.name,
+                displayName = f.name.substringBeforeLast('.').ifBlank { f.name },
+                fileName = f.name,
+                sizeKb = (f.length() / 1024L).coerceAtLeast(1L)
+            )
+        }
+    }
+
+    fun importCustomFontFromUri(ctx: Context, uri: Uri): Pair<String?, String> {
+        val appCtx = ctx.applicationContext ?: ctx
+        appContext = appCtx
+        val dir = customFontsDir(appCtx)
+        val rawName = queryDisplayName(appCtx, uri) ?: "custom_font_${System.currentTimeMillis()}.ttf"
+        val ext = rawName.substringAfterLast('.', "ttf").lowercase().let {
+            if (it == "ttf" || it == "otf" || it == "ttc") it else "ttf"
+        }
+        val base = rawName.substringBeforeLast('.')
+            .replace(Regex("[^\\p{L}\\p{N}_\\- .]"), "_")
+            .trim()
+            .take(40)
+            .ifBlank { "custom_font" }
+        val finalName = "$base.$ext"
+        val tmpFile = File(dir, "$finalName.tmp")
+        val outFile = File(dir, finalName)
+
+        return try {
+            val ins = appCtx.contentResolver.openInputStream(uri)
+                ?: return null to "无法读取所选字体文件"
+            ins.use { input ->
+                FileOutputStream(tmpFile).use { fos ->
+                    input.copyTo(fos, 65536)
+                }
+            }
+            if (!tmpFile.isFile || tmpFile.length() < 4096L) {
+                tmpFile.delete()
+                return null to "所选文件过小，不是有效的字体文件"
+            }
+            val hdr = ByteArray(4)
+            tmpFile.inputStream().use { it.read(hdr) }
+            val validMagic = (hdr[0] == 0x00.toByte() && hdr[1] == 0x01.toByte() && hdr[2] == 0x00.toByte() && hdr[3] == 0x00.toByte()) ||
+                (hdr[0] == 'O'.code.toByte() && hdr[1] == 'T'.code.toByte() && hdr[2] == 'T'.code.toByte() && hdr[3] == 'O'.code.toByte()) ||
+                (hdr[0] == 't'.code.toByte() && hdr[1] == 't'.code.toByte() && hdr[2] == 'c'.code.toByte() && hdr[3] == 'f'.code.toByte()) ||
+                (hdr[0] == 't'.code.toByte() && hdr[1] == 'r'.code.toByte() && hdr[2] == 'u'.code.toByte() && hdr[3] == 'e'.code.toByte())
+            if (!validMagic) {
+                tmpFile.delete()
+                return null to "文件格式不支持，请选择 .ttf / .otf / .ttc 字体文件"
+            }
+            val tf = try {
+                Typeface.createFromFile(tmpFile)
+            } catch (t: Throwable) {
+                tmpFile.delete()
+                return null to "字体解析失败：${t.message}"
+            }
+            if (outFile.exists()) outFile.delete()
+            if (!tmpFile.renameTo(outFile)) {
+                tmpFile.copyTo(outFile, overwrite = true)
+                tmpFile.delete()
+            }
+            val styleId = DxConfig.FONT_CUSTOM_PREFIX + finalName
+            val finalTf = try { Typeface.createFromFile(outFile) } catch (_: Throwable) { tf }
+            typefaceCache[styleId] = finalTf
+            DxLog.i(TAG, "Imported custom font: $finalName (${outFile.length() / 1024} KB)")
+            styleId to "已导入并保存字体：$base"
+        } catch (t: Throwable) {
+            try { tmpFile.delete() } catch (_: Throwable) {}
+            DxLog.e(TAG, "Import custom font failed: ${t.message}", t)
+            null to "导入字体失败：${t.message}"
+        }
+    }
+
+    fun deleteCustomFont(styleId: String, ctx: Context? = appContext): Boolean {
+        if (!styleId.startsWith(DxConfig.FONT_CUSTOM_PREFIX)) return false
+        val c = ctx ?: return false
+        val fn = styleId.removePrefix(DxConfig.FONT_CUSTOM_PREFIX)
+        val f = File(customFontsDir(c), fn)
+        typefaceCache.remove(styleId)
+        val ok = !f.exists() || f.delete()
+        if (activeStyle == styleId) {
+            configRef?.setAppFontStyle(DxConfig.FONT_DEFAULT)
+            onFontSettingChanged(DxConfig.FONT_DEFAULT)
+        }
+        return ok
+    }
+
+    private fun queryDisplayName(ctx: Context, uri: Uri): String? {
+        return try {
+            ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        } catch (_: Throwable) {
+            uri.lastPathSegment?.substringAfterLast('/')
+        }
+    }
+
+    fun resolveTypeface(style: String): Typeface? {
+        if (!style.startsWith(DxConfig.FONT_CUSTOM_PREFIX)) return null
+        typefaceCache[style]?.let { return it }
+        val ctx = appContext ?: return null
+        val fn = style.removePrefix(DxConfig.FONT_CUSTOM_PREFIX)
+        val f = File(customFontsDir(ctx), fn)
+        if (f.isFile && f.length() > 1024L) {
+            return try {
+                val tf = Typeface.createFromFile(f)
+                typefaceCache[style] = tf
+                tf
+            } catch (t: Throwable) {
+                DxLog.w(TAG, "Failed loading custom font $fn: ${t.message}")
+                null
+            }
+        }
+        return null
+    }
+
+    private fun updateActiveTypeface(tf: Typeface?) {
+        activeTypeface = tf
+        if (tf == null) {
+            styledTypefaces = arrayOfNulls(4)
+            return
+        }
+        val arr = arrayOfNulls<Typeface>(4)
+        arr[Typeface.NORMAL] = tf
+        arr[Typeface.BOLD] = try { Typeface.create(tf, Typeface.BOLD) } catch (_: Throwable) { tf }
+        arr[Typeface.ITALIC] = try { Typeface.create(tf, Typeface.ITALIC) } catch (_: Throwable) { tf }
+        arr[Typeface.BOLD_ITALIC] = try { Typeface.create(tf, Typeface.BOLD_ITALIC) } catch (_: Throwable) { tf }
+        styledTypefaces = arr
+    }
+
+    private fun reloadActiveFont(style: String) {
+        activeStyle = style
+        updateActiveTypeface(resolveTypeface(style))
+    }
+
+    fun onFontSettingChanged(style: String, extraRoot: View? = null) {
+        reloadActiveFont(style)
+        extraRoot?.let { applyToViewTree(it) }
+        val acts = synchronized(trackedActivities) { trackedActivities.toList() }
+        for (act in acts) {
+            if (!act.isFinishing && !act.isDestroyed) {
+                act.runOnUiThread {
+                    try {
+                        act.window?.decorView?.let { applyToViewTree(it) }
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
+    }
+
+    fun applyToTextView(tv: TextView) {
+        val target = activeTypeface
+        val dp = tv.resources.displayMetrics.density
+        val isCompactSingleLine = tv.maxLines == 1 && tv.height in 1..(44f * dp).roundToInt()
+        if (isCompactSingleLine && tv.includeFontPadding) {
+            tv.includeFontPadding = false
+        }
+        if (target != null) {
+            val styleKey = activeStyle
+            if (tv.getTag(TAG_KEY_FONT_APPLIED) == styleKey) return
+            if (tv.getTag(TAG_KEY_ORIG_TF) == null) {
+                tv.setTag(TAG_KEY_ORIG_TF, tv.typeface ?: NullTypefaceSentinel)
+            }
+            val prevStyle = tv.typeface?.style ?: Typeface.NORMAL
+            inFontApply.set(true)
+            try {
+                tv.setTypeface(target, prevStyle)
+                tv.setTag(TAG_KEY_FONT_APPLIED, styleKey)
+                tv.requestLayout()
+            } finally {
+                inFontApply.set(false)
+            }
+        } else {
+            val saved = tv.getTag(TAG_KEY_ORIG_TF) ?: return
+            inFontApply.set(true)
+            try {
+                tv.typeface = if (saved === NullTypefaceSentinel) null else saved as? Typeface
+                tv.setTag(TAG_KEY_ORIG_TF, null)
+                tv.setTag(TAG_KEY_FONT_APPLIED, null)
+                tv.requestLayout()
+            } finally {
+                inFontApply.set(false)
+            }
+        }
+    }
+
+    fun applyToCustomTextView(v: View) {
+        val clsName = v.javaClass.name
+        val isNoMeasured = clsName.endsWith("NoMeasuredTextView")
+        val isNeat = !isNoMeasured && clsName.contains("MMNeat7extView")
+        if (!isNoMeasured && !isNeat) return
+        try {
+            val getPaint = if (isNoMeasured) {
+                nmGetPaintMethod ?: v.javaClass.getMethod("getPaint").also { nmGetPaintMethod = it }
+            } else {
+                neatGetPaintMethod ?: v.javaClass.getMethod("getPaint").also { neatGetPaintMethod = it }
+            }
+            val paint = getPaint.invoke(v) as? TextPaint ?: return
+            val target = activeTypeface
+            if (target != null) {
+                val styleKey = activeStyle
+                if (v.getTag(TAG_KEY_FONT_APPLIED) == styleKey && paint.typeface === target) return
+                if (v.getTag(TAG_KEY_ORIG_TF) == null) {
+                    v.setTag(TAG_KEY_ORIG_TF, paint.typeface ?: NullTypefaceSentinel)
+                }
+                paint.typeface = target
+                v.setTag(TAG_KEY_FONT_APPLIED, styleKey)
+                v.requestLayout()
+                v.invalidate()
+            } else {
+                val saved = v.getTag(TAG_KEY_ORIG_TF) ?: return
+                paint.typeface = if (saved === NullTypefaceSentinel) null else saved as? Typeface
+                v.setTag(TAG_KEY_ORIG_TF, null)
+                v.setTag(TAG_KEY_FONT_APPLIED, null)
+                v.requestLayout()
+                v.invalidate()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun applyToViewTree(root: View, depth: Int = 0) {
+        if (depth > 36) return
+        if (root is TextView) {
+            applyToTextView(root)
+            return
+        }
+        val clsName = root.javaClass.name
+        if (clsName.endsWith("NoMeasuredTextView") || clsName.contains("MMNeat7extView")) {
+            applyToCustomTextView(root)
+            return
+        }
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                val c = root.getChildAt(i) ?: continue
+                applyToViewTree(c, depth + 1)
+            }
+        } else {
+            if (clsName.startsWith("com.example.dx.")) {
+                root.invalidate()
+            }
+        }
+    }
+}
