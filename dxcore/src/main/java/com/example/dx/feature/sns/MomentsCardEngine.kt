@@ -24,6 +24,8 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -52,11 +54,15 @@ internal object MomentsCardEngine {
     private const val TAG_KEY_EXPAND_WIRED = 0x5A584D05
     private const val TAG_KEY_OP_TV = 0x5A584D06
     private const val TAG_KEY_PHOTO_CFG_SIG = 0x5A584D07
+    private const val TAG_KEY_SIDE_BY_SIDE_WIDTH = 0x5A584D08
+    private const val TAG_KEY_AVATAR_CLIP_SIG = 0x5A584D09
+    private const val TAG_KEY_FOOTER_WATCHED = 0x5A584D0A
 
     private const val MAX_TEXT_LINES = 4
     private const val MAX_HORIZONTAL_PHOTOS = 5
     private const val TAG_NOTIFY_BELL = "dx_moments_notify_btn"
     private const val IMPROVE_HEADER_UIC = "com.tencent.mm.plugin.sns.ui.improve.component.header.ImproveHeaderUIC"
+    private const val SNS_COMMENT_FOOTER_CLASS = "com.tencent.mm.plugin.sns.ui.SnsCommentFooter"
 
     @Volatile private var activeConfig: DxConfig? = null
     @Volatile private var activeHooker: DxHooker? = null
@@ -76,6 +82,8 @@ internal object MomentsCardEngine {
     private val headerUicByActivity = Collections.synchronizedMap(java.util.WeakHashMap<Activity, WeakReference<Any>>())
     private val unreadCountByActivity = Collections.synchronizedMap(java.util.WeakHashMap<Activity, Int>())
     private val notifyBtnByActivity = Collections.synchronizedMap(java.util.WeakHashMap<Activity, WeakReference<MomentsNotifyBellView>>())
+    private val commentFooterByActivity = Collections.synchronizedMap(java.util.WeakHashMap<Activity, WeakReference<ViewGroup>>())
+    private val lastFooterScanMsByActivity = Collections.synchronizedMap(java.util.WeakHashMap<Activity, Long>())
     private val timelineCtxCache = Collections.synchronizedMap(java.util.WeakHashMap<Context, Boolean>())
     private val actionBarThrottleMap = Collections.synchronizedMap(java.util.WeakHashMap<View, LongArray>())
     private val transparentColorDrawable = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
@@ -114,7 +122,7 @@ internal object MomentsCardEngine {
 
     private class CardHolderState(
         val headerRow: LinearLayout,
-        val dxAvatarView: ImageView,
+        val dxAvatarView: ClippedAvatarImageView,
         val dxNickTv: TextView,
         val dxTimeTv: TextView,
         val footerBar: LinearLayout,
@@ -151,6 +159,12 @@ internal object MomentsCardEngine {
         var contentTvRef: WeakReference<TextView>? = null
         var opTvRef: WeakReference<TextView>? = null
         var textToggleListener: View.OnClickListener? = null
+        var sideBySideApplied: Boolean = false
+        var sideBySideLeftW: Int = 0
+        var sideBySideRightW: Int = 0
+        var sideBySideGapPx: Int = 0
+        var sideBySideMediaSlotRef: WeakReference<View>? = null
+        var sideBySideLayoutListener: View.OnLayoutChangeListener? = null
 
         var lastStyledDataIdentity: Int = 0
         var lastStyledConfigSig: Int = 0
@@ -199,6 +213,7 @@ internal object MomentsCardEngine {
             hooker.registerOwnerResetCallback("global_bg") { resetHookState() }
             installCoverCollapseHook(hooker, classLoader)
             installHeaderNotifyHook(hooker, classLoader)
+            installCommentFooterHooks(hooker, classLoader)
             installInteractionUtilHooks(hooker, classLoader)
             installPopupSuppressHooks(hooker)
             installProactiveMediaHooks(hooker, classLoader)
@@ -252,7 +267,7 @@ internal object MomentsCardEngine {
         h = h * 31 + (cfg?.getDotLineStrokeLevel() ?: 1)
         h = h * 31 + (cfg?.getMomentsMaxTextLines() ?: MAX_TEXT_LINES)
         h = h * 31 + if (cfg?.isMomentsShowExpandHintEnabled() != false) 1 else 0
-        h = h * 31 + if (cfg?.getMomentsPhotoLayout() == DxConfig.MOMENTS_PHOTO_GRID) 1 else 0
+        h = h * 31 + (cfg?.getMomentsPhotoLayout()?.hashCode() ?: 0)
         h = h * 31 + (cfg?.getMomentsMaxHorizontalPhotos() ?: MAX_HORIZONTAL_PHOTOS)
         h = h * 31 + if (cfg?.isMomentsCompactSingleMediaEnabled() != false) 1 else 0
         h = h * 31 + (scheme?.cardSurface ?: 0)
@@ -368,6 +383,242 @@ internal object MomentsCardEngine {
             DxLog.i(TAG, "Installed ImproveHeaderUIC unread notification sync hooks")
         } catch (t: Throwable) {
             DxLog.w(TAG, "ImproveHeaderUIC notify hook skipped: ${t.message}")
+        }
+    }
+
+    private fun installCommentFooterHooks(hooker: DxHooker, classLoader: ClassLoader) {
+        try {
+            val footerCls = Class.forName(SNS_COMMENT_FOOTER_CLASS, false, classLoader)
+            var hooked = 0
+            footerCls.declaredConstructors.forEachIndexed { idx, ctor ->
+                try {
+                    ctor.isAccessible = true
+                    hooker.hook("global_bg", "dx.moments-card.comment-footer-ctor-$idx", ctor) { chain ->
+                        val res = chain.proceed()
+                        val vg = chain.thisObject as? ViewGroup
+                        if (vg != null && activeConfig?.isFeatureEnabled("global_bg") != false) {
+                            registerAndWatchCommentFooter(vg)
+                        }
+                        res
+                    }
+                    hooked++
+                } catch (_: Throwable) {
+                }
+            }
+            val watchMethods = setOf("setVisibility", "onLayout", "onFinishInflate", "onAttachedToWindow")
+            var mIdx = 0
+            for (m in footerCls.declaredMethods) {
+                if (m.name !in watchMethods) continue
+                try {
+                    m.isAccessible = true
+                    hooker.hook("global_bg", "dx.moments-card.comment-footer-${m.name}-${mIdx++}", m) { chain ->
+                        val res = chain.proceed()
+                        val vg = chain.thisObject as? ViewGroup
+                        if (vg != null && activeConfig?.isFeatureEnabled("global_bg") != false) {
+                            registerAndWatchCommentFooter(vg)
+                            if (vg.visibility == View.VISIBLE) {
+                                styleSnsCommentFooter(vg)
+                            }
+                        }
+                        res
+                    }
+                    hooked++
+                } catch (_: Throwable) {
+                }
+            }
+            DxLog.i(TAG, "Installed SnsCommentFooter opaque-surface protection hooks ($hooked)")
+        } catch (t: Throwable) {
+            DxLog.w(TAG, "SnsCommentFooter hook fallback (will use decorView scan): ${t.message}")
+        }
+    }
+
+    private fun registerAndWatchCommentFooter(footer: ViewGroup) {
+        val act = unwrapActivityFromCtx(footer.context)
+        if (act != null) {
+            commentFooterByActivity[act] = WeakReference(footer)
+        }
+        if (footer.getTag(TAG_KEY_FOOTER_WATCHED) != true) {
+            footer.setTag(TAG_KEY_FOOTER_WATCHED, true)
+            footer.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                if (v is ViewGroup && v.visibility == View.VISIBLE && activeConfig?.isFeatureEnabled("global_bg") != false) {
+                    styleSnsCommentFooter(v)
+                }
+            }
+        }
+    }
+
+    private fun ensureCommentFooterStyledForContext(ctx: Context?, forceScan: Boolean = false) {
+        if (activeConfig?.isFeatureEnabled("global_bg") == false) return
+        val act = unwrapActivityFromCtx(ctx) ?: return
+        var footer = commentFooterByActivity[act]?.get()
+        if (footer == null || !footer.isAttachedToWindow) {
+            val now = SystemClock.uptimeMillis()
+            val lastScan = lastFooterScanMsByActivity[act] ?: 0L
+            if (forceScan || (now - lastScan) >= 400L) {
+                lastFooterScanMsByActivity[act] = now
+                val decor = act.window?.decorView as? ViewGroup
+                if (decor != null) {
+                    footer = findCommentFooterInTree(decor, 0)
+                    if (footer != null) {
+                        registerAndWatchCommentFooter(footer)
+                    }
+                }
+            }
+        }
+        if (footer != null && footer.visibility == View.VISIBLE) {
+            styleSnsCommentFooter(footer)
+        }
+    }
+
+    private fun findCommentFooterInTree(node: View, depth: Int): ViewGroup? {
+        if (depth > 14) return null
+        val cn = node.javaClass.name
+        if (node is ViewGroup) {
+            if (cn.contains("SnsCommentFooter", ignoreCase = true) ||
+                cn.contains("CommentFooter", ignoreCase = true)
+            ) {
+                return node
+            }
+            if (cn.contains("RecyclerView") || cn.contains("ListView") || cn.contains("ActionBar")) {
+                return null
+            }
+            if (node.visibility == View.VISIBLE) {
+                for (i in 0 until node.childCount) {
+                    val c = node.getChildAt(i) ?: continue
+                    if (c is EditText && c.visibility == View.VISIBLE) {
+                        val hint = c.hint?.toString().orEmpty()
+                        if (hint.contains("发表评论") || hint.contains("回复") || hint.contains("Comment", ignoreCase = true)) {
+                            return node
+                        }
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val found = findCommentFooterInTree(node.getChildAt(i) ?: continue, depth + 1)
+                if (found != null) return found
+            }
+        }
+        return null
+    }
+
+    internal fun isProtectedCommentFooterView(v: View): Boolean {
+        if (v.background is SnsCommentFooterDrawable || v.background is SnsCommentInputPillDrawable) return true
+        if (MomentsCommentBeautifier.isProtectedCommentFooterView(v)) return true
+        if (v is ViewGroup && v.childCount in 1..12) {
+            for (i in 0 until v.childCount) {
+                val c = v.getChildAt(i) ?: continue
+                if (c is EditText) return true
+            }
+        }
+        return false
+    }
+
+    private fun styleSnsCommentFooter(footer: ViewGroup) {
+        try {
+            val ctx = footer.context ?: return
+            val dp = ctx.resources.displayMetrics.density
+            val screenH = ctx.resources.displayMetrics.heightPixels
+            val scheme = com.example.dx.feature.globalBg.GlobalBgFeature.resolveMonetScheme(ctx, activeConfig)
+            val isNight = scheme.isDark
+
+            val opaqueCardBg = (0xFF shl 24) or (scheme.cardSurface and 0x00FFFFFF)
+            val hairlineColor = ((if (isNight) 0xA8 else 0xC8) shl 24) or (scheme.outlineVariant and 0x00FFFFFF)
+            val opaquePillBg = (0xFF shl 24) or (scheme.searchPillSurface and 0x00FFFFFF)
+            val pillStrokeColor = ((if (isNight) 0x62 else 0x7E) shl 24) or (scheme.outlineVariant and 0x00FFFFFF)
+            val borderPx = (1f * dp).coerceAtLeast(1f)
+            val pillStrokePx = (0.85f * dp).coerceAtLeast(1f)
+            val pillRadiusPx = 12f * dp
+
+            fun applyOpaqueBarBg(target: View, withTopHairline: Boolean) {
+                val wantBorder = if (withTopHairline) borderPx else 0f
+                val cur = target.background
+                if (cur !is SnsCommentFooterDrawable ||
+                    cur.fillColor != opaqueCardBg ||
+                    cur.borderColor != hairlineColor ||
+                    kotlin.math.abs(cur.borderWidthPx - wantBorder) > 0.1f
+                ) {
+                    target.background = SnsCommentFooterDrawable(opaqueCardBg, hairlineColor, wantBorder)
+                }
+                if (target.alpha < 0.99f) target.alpha = 1f
+            }
+
+            val isFullHeightWrapper = footer.height > (screenH * 0.65f).toInt()
+            if (!isFullHeightWrapper) {
+                applyOpaqueBarBg(footer, withTopHairline = true)
+            }
+            if (footer.elevation < 4f * dp) {
+                footer.elevation = 4f * dp
+            }
+
+            val footerW = footer.width.takeIf { it > 0 } ?: ctx.resources.displayMetrics.widthPixels
+            val minPadH = (12f * dp).toInt()
+            val minPadV = (6f * dp).toInt()
+
+            fun walk(node: View, depth: Int) {
+                if (depth > 7) return
+                if (node is Button) return
+                if (node is EditText) {
+                    val cur = node.background
+                    if (cur !is SnsCommentInputPillDrawable ||
+                        cur.fillColor != opaquePillBg ||
+                        cur.strokeColor != pillStrokeColor
+                    ) {
+                        node.background = SnsCommentInputPillDrawable(
+                            fillColor = opaquePillBg,
+                            strokeColor = pillStrokeColor,
+                            radiusPx = pillRadiusPx,
+                            strokeWidthPx = pillStrokePx
+                        )
+                    }
+                    if (node.currentTextColor != scheme.onSurface) {
+                        node.setTextColor(scheme.onSurface)
+                    }
+                    if (node.hintTextColors?.defaultColor != scheme.onSurfaceVariant) {
+                        node.setHintTextColor(scheme.onSurfaceVariant)
+                    }
+                    val pL = maxOf(node.paddingLeft, minPadH)
+                    val pR = maxOf(node.paddingRight, minPadH)
+                    val pT = maxOf(node.paddingTop, minPadV)
+                    val pB = maxOf(node.paddingBottom, minPadV)
+                    if (node.paddingLeft != pL || node.paddingTop != pT || node.paddingRight != pR || node.paddingBottom != pB) {
+                        node.setPadding(pL, pT, pR, pB)
+                    }
+
+                    var p = node.parent as? ViewGroup
+                    var hops = 0
+                    while (p != null && hops++ < 3) {
+                        val pw = if (p.width > 0) p.width else p.measuredWidth
+                        val ph = if (p.height > 0) p.height else p.measuredHeight
+                        if (pw >= (footerW * 0.85f).toInt() && ph in 1..(180f * dp).toInt()) {
+                            applyOpaqueBarBg(p, withTopHairline = isFullHeightWrapper || p === footer)
+                            break
+                        }
+                        if (p === footer) break
+                        p = p.parent as? ViewGroup
+                    }
+                    return
+                }
+                if (node is ViewGroup) {
+                    val cn = node.javaClass.name
+                    if (node !== footer && node.visibility == View.VISIBLE &&
+                        (cn.contains("SmileyPanel", ignoreCase = true) ||
+                            cn.contains("ChatFooterPanel", ignoreCase = true) ||
+                            cn.contains("EmojiPanel", ignoreCase = true) ||
+                            cn.contains("CommentFooter", ignoreCase = true))
+                    ) {
+                        val nh = if (node.height > 0) node.height else node.measuredHeight
+                        if (nh <= (screenH * 0.65f).toInt()) {
+                            applyOpaqueBarBg(node, withTopHairline = true)
+                        }
+                    }
+                    for (i in 0 until node.childCount) {
+                        val c = node.getChildAt(i) ?: continue
+                        walk(c, depth + 1)
+                    }
+                }
+            }
+            walk(footer, 0)
+        } catch (_: Throwable) {
         }
     }
 
@@ -800,7 +1051,7 @@ internal object MomentsCardEngine {
         }
         fun walk(node: View, d: Int) {
             if (d > 8) return
-            if (node.tag == TAG_NOTIFY_BELL) return
+            if (node.tag == TAG_NOTIFY_BELL || isProtectedCommentFooterView(node)) return
             if (node is TextView) {
                 val txt = node.text?.toString()?.trim().orEmpty()
                 if (txt.isNotEmpty()) {
@@ -930,6 +1181,7 @@ internal object MomentsCardEngine {
     }
 
     fun configureMomentsListContainer(listVg: ViewGroup, dp: Float) {
+        ensureCommentFooterStyledForContext(listVg.context)
         if (!isEnabled()) return
         val hideCover = activeConfig?.isMomentsHideCoverEnabled() ?: true
         val topClearance = if (hideCover) computeMomentsTopClearancePx(listVg.context, dp) else 0
@@ -1205,13 +1457,20 @@ internal object MomentsCardEngine {
                 existingState.lastStyledCommentChildren == cmtChildren &&
                 mediaHeightStable &&
                 existingState.lastStyledOverrideHash == ovNow &&
-                itemView.background is MomentsCardDrawable
+                itemView.background is MomentsCardDrawable &&
+                (!existingState.sideBySideApplied ||
+                    (hasNonEmptyPostText(contentView) && hasVisiblePhotoOrVideoMedia(contentContainer)))
             ) {
 
                 if (avatar != null && avatar.visibility != View.GONE) avatar.visibility = View.GONE
                 if (nickName != null && nickName.visibility != View.GONE) nickName.visibility = View.GONE
                 if (divider != null && divider.visibility != View.GONE) divider.visibility = View.GONE
+                val liveAvPct = (activeConfig?.getGlobalAvatarRadiusPct() ?: 50).coerceIn(0, 50)
+                existingState.dxAvatarView.setAvatarRadiusPct(liveAvPct)
                 ensureFooterPlacedAboveComments(existingState.footerBar, itemView, rightPanel, commentContainer, dp)
+                if (existingState.sideBySideApplied) {
+                    syncSideBySideMarginsIfNeeded(existingState, contentView)
+                }
                 if (cachedTv != null) {
                     val clamp = activeConfig?.getMomentsMaxTextLines() ?: MAX_TEXT_LINES
                     val wantMax = if (clamp <= 0 || isExpNow) Int.MAX_VALUE else clamp
@@ -1337,8 +1596,10 @@ internal object MomentsCardEngine {
             if (avDrawable != null && state.dxAvatarView.drawable !== avDrawable) {
                 state.dxAvatarView.setImageDrawable(avDrawable)
             }
-            com.example.dx.feature.globalBg.GlobalBgFeature.applyUnifiedAvatarClip(state.dxAvatarView)
+            applyLiveAvatarClip(avatar)
         }
+        applyLiveAvatarClip(state.dxAvatarView)
+        clipCardAvatarsRecursive(itemView, state.dxAvatarView, contentContainer, depth = 0)
         val nickStr = nickName?.text?.toString()?.trim().orEmpty()
         if (state.dxNickTv.currentTextColor != primaryText) {
             state.dxNickTv.setTextColor(primaryText)
@@ -1389,9 +1650,43 @@ internal object MomentsCardEngine {
         val displayLikeCount = override?.second ?: metrics.likeCount
         val displayCommentCount = metrics.commentCount
 
+        val isSideBySideMode = activeConfig?.getMomentsPhotoLayout() == DxConfig.MOMENTS_PHOTO_SIDE_BY_SIDE
+        val hasText = hasNonEmptyPostText(contentView)
+        val hasMedia = hasVisiblePhotoOrVideoMedia(contentContainer)
+        val commonParent = (contentView?.parent as? LinearLayout)?.takeIf { it.orientation == LinearLayout.VERTICAL }
+        val mediaSlot = if (commonParent != null && contentContainer != null) {
+            findDirectChildOf(commonParent, contentContainer)
+        } else {
+            null
+        }
+        val shouldSideBySide = isSideBySideMode && hasText && hasMedia &&
+            commonParent != null && mediaSlot != null && mediaSlot !== contentView
+
+        val sbsGapPx = if (shouldSideBySide) (10f * dp).toInt() else 0
+        val sbsLeftW: Int
+        val sbsRightW: Int
+        if (shouldSideBySide) {
+            val itemW = itemView.width.takeIf { it > 0 } ?: itemView.resources.displayMetrics.widthPixels
+            val innerW = (itemW - itemView.paddingLeft - itemView.paddingRight).coerceAtLeast((240f * dp).toInt())
+            sbsLeftW = (innerW * 0.42f).toInt()
+            sbsRightW = (innerW - sbsLeftW - sbsGapPx).coerceAtLeast((120f * dp).toInt())
+        } else {
+            sbsLeftW = 0
+            sbsRightW = 0
+        }
+
         if (contentView != null) {
             val accentColor = scheme?.primary ?: if (isNight) 0xFF93C5FD.toInt() else 0xFF334155.toInt()
-            stylePostTextContent(contentView, itemView, state, metrics.postKey, bodyText, accentColor, dp)
+            stylePostTextContent(
+                contentView = contentView,
+                itemView = itemView,
+                state = state,
+                postKey = metrics.postKey,
+                bodyColor = bodyText,
+                accentColor = accentColor,
+                dp = dp,
+                overrideAvailW = sbsLeftW
+            )
         }
 
         val curMediaH = contentContainer?.height ?: -1
@@ -1399,25 +1694,41 @@ internal object MomentsCardEngine {
             state.mediaCompactionDataId = dataIdentity
             state.mediaCompactionCount = 0
         }
+        val sideBySideStateChanged = state.sideBySideApplied != shouldSideBySide ||
+            (shouldSideBySide && state.sideBySideRightW != sbsRightW)
         val mediaHeightJumped = kotlin.math.abs(curMediaH - state.lastStyledMediaHeight) > (8f * dp).toInt()
         val mediaNeedsSync = state.lastStyledDataIdentity != dataIdentity ||
             state.lastStyledConfigSig != cfgSig ||
+            sideBySideStateChanged ||
             (mediaHeightJumped && state.mediaCompactionCount < 2)
         if (mediaNeedsSync) {
             state.mediaCompactionCount++
             if (contentContainer != null) {
-                stylePostMediaContainer(contentContainer, dp)
+                stylePostMediaContainer(contentContainer, dp, sideBySideRightW = sbsRightW)
                 if (!contentContainer.hasOnClickListeners()) {
                     contentContainer.setOnClickListener { v -> openMomentsDetailPage(v.context, state) }
                 }
             }
             if (rightPanel != null && rightPanel !== contentContainer) {
-                scanAndHookMultiPhotoRecursive(rightPanel, contentContainer, dp, depth = 0)
+                scanAndHookMultiPhotoRecursive(rightPanel, contentContainer, dp, depth = 0, sideBySideRightW = sbsRightW)
                 if (!rightPanel.hasOnClickListeners()) {
                     rightPanel.setOnClickListener { v -> openMomentsDetailPage(v.context, state) }
                 }
             }
         }
+
+        applyOrRestoreSideBySideLayout(
+            state = state,
+            itemView = itemView,
+            contentView = contentView,
+            commonParent = commonParent,
+            mediaSlot = mediaSlot,
+            shouldSideBySide = shouldSideBySide,
+            leftW = sbsLeftW,
+            rightW = sbsRightW,
+            gapPx = sbsGapPx,
+            dp = dp
+        )
 
         updateFooterCountsOnly(state, displayLiked, displayLikeCount, displayCommentCount, mutedText)
 
@@ -1576,13 +1887,12 @@ internal object MomentsCardEngine {
         }
 
         val avSize = (34f * dp).toInt()
-        val dxAvatarView = ImageView(ctx).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
+        val initialAvPct = (activeConfig?.getGlobalAvatarRadiusPct() ?: 50).coerceIn(0, 50)
+        val dxAvatarView = ClippedAvatarImageView(ctx, initialAvPct).apply {
             layoutParams = LinearLayout.LayoutParams(avSize, avSize).apply {
                 marginEnd = (9f * dp).toInt()
             }
         }
-        com.example.dx.feature.globalBg.GlobalBgFeature.applyUnifiedAvatarClip(dxAvatarView)
 
         val nameCol = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
@@ -1778,14 +2088,15 @@ internal object MomentsCardEngine {
         postKey: String,
         bodyColor: Int,
         accentColor: Int,
-        dp: Float
+        dp: Float,
+        overrideAvailW: Int = 0
     ) {
 
         if (contentView.paddingLeft != 0 || contentView.paddingRight != 0) {
             contentView.setPadding(0, 0, 0, 0)
         }
         val clp = contentView.layoutParams
-        if (clp is ViewGroup.MarginLayoutParams && (clp.topMargin != 0 || clp.marginStart != 0 || clp.leftMargin != 0)) {
+        if (overrideAvailW <= 0 && clp is ViewGroup.MarginLayoutParams && (clp.topMargin != 0 || clp.marginStart != 0 || clp.leftMargin != 0)) {
             clp.topMargin = 0
             clp.marginStart = 0
             clp.leftMargin = 0
@@ -1852,6 +2163,9 @@ internal object MomentsCardEngine {
                     textView.requestLayout()
                     cView.requestLayout()
                     cardRoot.requestLayout()
+                    if (state.sideBySideApplied) {
+                        cView.post { syncSideBySideMarginsIfNeeded(state, cView) }
+                    }
 
                     if (needSnap && rv != null) {
                         rv.post { snapChildTopViaScrollBy(rv, rvChild, targetTop, dp) }
@@ -1860,7 +2174,7 @@ internal object MomentsCardEngine {
                     DxLog.i(TAG, "Collapsed long post key=$key curTop=$curTop afterScrollTop=$afterScrollTop targetTop=$targetTop snap=$needSnap")
                 } else {
                     val isLong = (hintTv != null && hintTv.visibility == View.VISIBLE) ||
-                        isPostTextTruncated(textView, cView, curClamp)
+                        isPostTextTruncated(textView, cView, curClamp, if (state.sideBySideApplied) state.sideBySideLeftW else 0)
                     if (!isLong) {
                         openMomentsDetailPage(v.context, state)
                         return@OnClickListener
@@ -1884,6 +2198,9 @@ internal object MomentsCardEngine {
                     textView.requestLayout()
                     cView.requestLayout()
                     cardRoot.requestLayout()
+                    if (state.sideBySideApplied) {
+                        cView.post { syncSideBySideMarginsIfNeeded(state, cView) }
+                    }
 
                     textView.postDelayed({
                         try {
@@ -1891,6 +2208,9 @@ internal object MomentsCardEngine {
                                 textView.maxLines = Int.MAX_VALUE
                                 textView.ellipsize = null
                                 textView.requestLayout()
+                                if (state.sideBySideApplied) {
+                                    cView.post { syncSideBySideMarginsIfNeeded(state, cView) }
+                                }
                             }
                         } catch (_: Throwable) {
                         }
@@ -1937,14 +2257,14 @@ internal object MomentsCardEngine {
             if (clampLines <= 0 || !showExpandHint || tv == null) {
                 if (opTv.visibility != View.GONE) opTv.visibility = View.GONE
             } else {
-                val truncated = isExpanded || isPostTextTruncated(tv, contentView, clampLines)
+                val truncated = isExpanded || isPostTextTruncated(tv, contentView, clampLines, overrideAvailW)
                 applyExpandHintStyle(opTv, isExpanded, truncated, accentColor, dp, toggleListener)
                 if (!truncated && tv.layout == null) {
                     tv.post {
                         try {
                             if (state.currentPostKey == postKey) {
                                 val expNow = expandedPostKeys.contains(postKey)
-                                val truncNow = expNow || isPostTextTruncated(tv, contentView, clampLines)
+                                val truncNow = expNow || isPostTextTruncated(tv, contentView, clampLines, overrideAvailW)
                                 applyExpandHintStyle(opTv, expNow, truncNow, accentColor, dp, toggleListener)
                             }
                         } catch (_: Throwable) {
@@ -2005,7 +2325,12 @@ internal object MomentsCardEngine {
         return null
     }
 
-    private fun isPostTextTruncated(tv: TextView, contentView: ViewGroup, clampLines: Int): Boolean {
+    private fun isPostTextTruncated(
+        tv: TextView,
+        contentView: ViewGroup,
+        clampLines: Int,
+        overrideAvailW: Int = 0
+    ): Boolean {
         if (clampLines <= 0 || clampLines == Int.MAX_VALUE) return false
         val txt = tv.text?.toString().orEmpty()
         if (txt.isEmpty()) return false
@@ -2026,7 +2351,8 @@ internal object MomentsCardEngine {
             if (full.length > txt.length + 2) return true
         } catch (_: Throwable) {
         }
-        val availW = (tv.width - tv.paddingLeft - tv.paddingRight).takeIf { it > 0 }
+        val availW = (if (overrideAvailW > 0) (overrideAvailW - tv.paddingLeft - tv.paddingRight) else (tv.width - tv.paddingLeft - tv.paddingRight))
+            .takeIf { it > 0 }
             ?: (tv.resources.displayMetrics.widthPixels - (52f * tv.resources.displayMetrics.density).toInt())
         if (availW > 0) {
             val estimatedLines = txt.split('\n').sumOf { para ->
@@ -2123,10 +2449,10 @@ internal object MomentsCardEngine {
         return null
     }
 
-    private fun stylePostMediaContainer(container: ViewGroup, dp: Float) {
+    private fun stylePostMediaContainer(container: ViewGroup, dp: Float, sideBySideRightW: Int = 0) {
         val clp = container.layoutParams
         var lpChanged = false
-        if (clp is ViewGroup.MarginLayoutParams) {
+        if (sideBySideRightW <= 0 && clp is ViewGroup.MarginLayoutParams) {
             val wantTop = (6f * dp).toInt()
             if (clp.topMargin != wantTop || clp.marginStart != 0 || clp.leftMargin != 0) {
                 clp.topMargin = wantTop
@@ -2140,9 +2466,9 @@ internal object MomentsCardEngine {
             container.minimumHeight = 0
         }
         val compactSingle = activeConfig?.isMomentsCompactSingleMediaEnabled() != false
-        if (clp != null && clp.height > 0 && (compactSingle || !hasAnyVisibleChild(container))) {
-            val maxAllowed = (118f * dp).toInt()
-            if (!hasAnyVisibleChild(container) || clp.height > maxAllowed) {
+        if (clp != null && clp.height > 0 && (sideBySideRightW > 0 || compactSingle || !hasAnyVisibleChild(container))) {
+            val maxAllowed = ((if (sideBySideRightW > 0) 240f else 118f) * dp).toInt()
+            if (!hasAnyVisibleChild(container) || sideBySideRightW > 0 || clp.height > maxAllowed) {
                 clp.height = ViewGroup.LayoutParams.WRAP_CONTENT
                 lpChanged = true
             }
@@ -2150,7 +2476,7 @@ internal object MomentsCardEngine {
         if (lpChanged && clp != null) {
             container.layoutParams = clp
         }
-        scanAndHookMultiPhotoRecursive(container, container, dp, depth = 0)
+        scanAndHookMultiPhotoRecursive(container, container, dp, depth = 0, sideBySideRightW = sideBySideRightW)
     }
 
     private fun hasAnyVisibleChild(vg: ViewGroup): Boolean {
@@ -2161,13 +2487,275 @@ internal object MomentsCardEngine {
         return false
     }
 
-    private fun scanAndHookMultiPhotoRecursive(vg: ViewGroup, stopAtContainer: ViewGroup?, dp: Float, depth: Int) {
-        if (depth > 6) return
-        val radiusPx = 10f * dp
+    private fun hasNonEmptyPostText(contentView: ViewGroup?): Boolean {
+        if (contentView == null || contentView.visibility != View.VISIBLE) return false
+        val tv = resolveContentTextView(contentView) ?: return false
+        return !tv.text?.toString()?.trim().isNullOrEmpty()
+    }
 
-        val photoCfgSig = "${activeConfig?.getMomentsPhotoLayout()}:${activeConfig?.getMomentsMaxHorizontalPhotos()}"
+    private fun hasVisiblePhotoOrVideoMedia(container: ViewGroup?, depth: Int = 0): Boolean {
+        if (container == null || container.visibility != View.VISIBLE || depth > 5) return false
+        if (isMultiPhotoGrid(container)) {
+            return container.childCount > 0 && hasAnyVisibleChild(container)
+        }
+        for (i in 0 until container.childCount) {
+            val c = container.getChildAt(i) ?: continue
+            if (c.visibility != View.VISIBLE) continue
+            val cn = c.javaClass.name
+            if (c is ViewGroup && isMultiPhotoGrid(c)) {
+                if (c.childCount > 0 && hasAnyVisibleChild(c)) return true
+            } else if (cn.contains("MaskImageWithLivePhotoTagView") ||
+                cn.contains("ImproveVideoFrameLayout") ||
+                cn.contains("FlexibleVideoView") ||
+                cn.contains("SnsVideoView")
+            ) {
+                return true
+            } else if (c is ImageView && !cn.contains("Avatar") && (cn.contains("MaskImage") || cn.contains("TagImage"))) {
+                return true
+            } else if (c is ViewGroup) {
+
+                if (cn.contains("RoundedCorner") && hasVisibleChildText(c)) continue
+                if (hasVisiblePhotoOrVideoMedia(c, depth + 1)) return true
+            }
+        }
+        return false
+    }
+
+    private fun findDirectChildOf(parent: ViewGroup, descendant: View): View? {
+        var cur: View? = descendant
+        var hops = 0
+        while (cur != null && hops++ < 6) {
+            val p = cur.parent
+            if (p === parent) return cur
+            cur = p as? View
+        }
+        return null
+    }
+
+    private fun measureVisibleBetweenHeight(parent: LinearLayout, first: View, second: View): Int {
+        val idx1 = parent.indexOfChild(first)
+        val idx2 = parent.indexOfChild(second)
+        if (idx1 < 0 || idx2 <= idx1 + 1) return 0
+        var sum = 0
+        for (i in (idx1 + 1) until idx2) {
+            val c = parent.getChildAt(i) ?: continue
+            if (c.visibility == View.GONE) continue
+            val lp = c.layoutParams as? ViewGroup.MarginLayoutParams
+            val h = if (c.height > 0) c.height else c.measuredHeight
+            sum += h + (lp?.topMargin ?: 0) + (lp?.bottomMargin ?: 0)
+        }
+        return sum
+    }
+
+    private fun applyOrRestoreSideBySideLayout(
+        state: CardHolderState,
+        itemView: ViewGroup,
+        contentView: ViewGroup?,
+        commonParent: LinearLayout?,
+        mediaSlot: View?,
+        shouldSideBySide: Boolean,
+        leftW: Int,
+        rightW: Int,
+        gapPx: Int,
+        dp: Float
+    ) {
+        if (!shouldSideBySide || contentView == null || commonParent == null || mediaSlot == null) {
+            val prevSlot = state.sideBySideMediaSlotRef?.get()
+            state.sideBySideLayoutListener?.let { l ->
+                contentView?.removeOnLayoutChangeListener(l)
+                mediaSlot?.removeOnLayoutChangeListener(l)
+                if (prevSlot != null && prevSlot !== mediaSlot) {
+                    prevSlot.removeOnLayoutChangeListener(l)
+                }
+            }
+            if (contentView != null) {
+                val clp = contentView.layoutParams
+                if (clp is ViewGroup.MarginLayoutParams) {
+                    var changed = false
+                    if (clp.width != ViewGroup.LayoutParams.MATCH_PARENT) {
+                        clp.width = ViewGroup.LayoutParams.MATCH_PARENT
+                        changed = true
+                    }
+                    if (clp.leftMargin != 0 || clp.marginStart != 0 || clp.rightMargin != 0 || clp.marginEnd != 0 ||
+                        clp.topMargin != 0 || clp.bottomMargin != 0
+                    ) {
+                        clp.leftMargin = 0
+                        clp.marginStart = 0
+                        clp.rightMargin = 0
+                        clp.marginEnd = 0
+                        clp.topMargin = 0
+                        clp.bottomMargin = 0
+                        changed = true
+                    }
+                    if (changed) contentView.layoutParams = clp
+                }
+            }
+            val restoreMedia: (View?) -> Unit = { slot ->
+                if (slot != null && slot !== contentView) {
+                    val mlp = slot.layoutParams
+                    if (mlp is ViewGroup.MarginLayoutParams) {
+                        val wantTop = (6f * dp).toInt()
+                        if (state.sideBySideApplied || mlp.topMargin < 0 || mlp.leftMargin > 0 || mlp.marginStart > 0 ||
+                            (mlp.width > 0 && mlp.width != ViewGroup.LayoutParams.MATCH_PARENT)
+                        ) {
+                            mlp.width = ViewGroup.LayoutParams.MATCH_PARENT
+                            mlp.topMargin = wantTop
+                            mlp.bottomMargin = 0
+                            mlp.leftMargin = 0
+                            mlp.marginStart = 0
+                            mlp.rightMargin = 0
+                            mlp.marginEnd = 0
+                            slot.layoutParams = mlp
+                        }
+                    }
+                }
+            }
+            restoreMedia(mediaSlot)
+            if (prevSlot != null && prevSlot !== mediaSlot) {
+                restoreMedia(prevSlot)
+            }
+            state.sideBySideApplied = false
+            state.sideBySideLeftW = 0
+            state.sideBySideRightW = 0
+            state.sideBySideGapPx = 0
+            state.sideBySideMediaSlotRef = null
+            return
+        }
+
+        if (commonParent.clipChildren) commonParent.clipChildren = false
+        if (itemView.clipChildren) itemView.clipChildren = false
+
+        val textTopPad = (2f * dp).toInt()
+        val clp = contentView.layoutParams as? ViewGroup.MarginLayoutParams ?: return
+        var cChanged = false
+        if (clp.width != leftW) {
+            clp.width = leftW
+            cChanged = true
+        }
+        if (clp.height != ViewGroup.LayoutParams.WRAP_CONTENT) {
+            clp.height = ViewGroup.LayoutParams.WRAP_CONTENT
+            cChanged = true
+        }
+        if (clp.leftMargin != 0 || clp.marginStart != 0 || clp.rightMargin != 0 || clp.marginEnd != 0 ||
+            clp.topMargin != textTopPad || clp.bottomMargin != 0
+        ) {
+            clp.leftMargin = 0
+            clp.marginStart = 0
+            clp.rightMargin = 0
+            clp.marginEnd = 0
+            clp.topMargin = textTopPad
+            clp.bottomMargin = 0
+            cChanged = true
+        }
+        if (clp is LinearLayout.LayoutParams && clp.gravity != (Gravity.START or Gravity.TOP)) {
+            clp.gravity = Gravity.START or Gravity.TOP
+            cChanged = true
+        }
+        if (cChanged) contentView.layoutParams = clp
+
+        val textWSpec = View.MeasureSpec.makeMeasureSpec(leftW, View.MeasureSpec.EXACTLY)
+        val unspecH = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        contentView.measure(textWSpec, unspecH)
+        val measuredTextH = contentView.measuredHeight
+
+        val mediaWSpec = View.MeasureSpec.makeMeasureSpec(rightW, View.MeasureSpec.EXACTLY)
+        mediaSlot.measure(mediaWSpec, unspecH)
+        val measuredMediaH = mediaSlot.measuredHeight
+
+        val betweenH = measureVisibleBetweenHeight(commonParent, contentView, mediaSlot)
+        val wantTopMargin = -(measuredTextH + betweenH)
+        val wantBottomMargin = (measuredTextH - measuredMediaH).coerceAtLeast(0)
+        val wantLeftMargin = leftW + gapPx
+
+        val mlp = mediaSlot.layoutParams as? ViewGroup.MarginLayoutParams ?: return
+        var mChanged = false
+        if (mlp.width != rightW) {
+            mlp.width = rightW
+            mChanged = true
+        }
+        if (mlp.height != ViewGroup.LayoutParams.WRAP_CONTENT) {
+            mlp.height = ViewGroup.LayoutParams.WRAP_CONTENT
+            mChanged = true
+        }
+        if (mlp.leftMargin != wantLeftMargin || mlp.marginStart != wantLeftMargin ||
+            mlp.rightMargin != 0 || mlp.marginEnd != 0
+        ) {
+            mlp.leftMargin = wantLeftMargin
+            mlp.marginStart = wantLeftMargin
+            mlp.rightMargin = 0
+            mlp.marginEnd = 0
+            mChanged = true
+        }
+        if (kotlin.math.abs(mlp.topMargin - wantTopMargin) > 1 ||
+            kotlin.math.abs(mlp.bottomMargin - wantBottomMargin) > 1
+        ) {
+            mlp.topMargin = wantTopMargin
+            mlp.bottomMargin = wantBottomMargin
+            mChanged = true
+        }
+        if (mlp is LinearLayout.LayoutParams && mlp.gravity != (Gravity.START or Gravity.TOP)) {
+            mlp.gravity = Gravity.START or Gravity.TOP
+            mChanged = true
+        }
+        if (mChanged) mediaSlot.layoutParams = mlp
+
+        val prevSlot = state.sideBySideMediaSlotRef?.get()
+        val listener = state.sideBySideLayoutListener ?: View.OnLayoutChangeListener { v, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if (!state.sideBySideApplied) return@OnLayoutChangeListener
+            if ((bottom - top) != (oldBottom - oldTop)) {
+                v.post { syncSideBySideMarginsIfNeeded(state, state.nativeContentViewRef?.get()) }
+            }
+        }.also { state.sideBySideLayoutListener = it }
+
+        if (prevSlot != null && prevSlot !== mediaSlot) {
+            prevSlot.removeOnLayoutChangeListener(listener)
+        }
+        contentView.removeOnLayoutChangeListener(listener)
+        contentView.addOnLayoutChangeListener(listener)
+        mediaSlot.removeOnLayoutChangeListener(listener)
+        mediaSlot.addOnLayoutChangeListener(listener)
+
+        state.sideBySideApplied = true
+        state.sideBySideLeftW = leftW
+        state.sideBySideRightW = rightW
+        state.sideBySideGapPx = gapPx
+        state.sideBySideMediaSlotRef = WeakReference(mediaSlot)
+    }
+
+    private fun syncSideBySideMarginsIfNeeded(state: CardHolderState, contentView: ViewGroup?) {
+        if (!state.sideBySideApplied || contentView == null) return
+        val mediaSlot = state.sideBySideMediaSlotRef?.get() ?: return
+        val commonParent = contentView.parent as? LinearLayout ?: return
+        if (mediaSlot.parent !== commonParent) return
+        val textH = if (contentView.height > 0) contentView.height else contentView.measuredHeight
+        val mediaH = if (mediaSlot.height > 0) mediaSlot.height else mediaSlot.measuredHeight
+        if (textH <= 0 && mediaH <= 0) return
+        val betweenH = measureVisibleBetweenHeight(commonParent, contentView, mediaSlot)
+        val wantTop = -(textH + betweenH)
+        val wantBot = (textH - mediaH).coerceAtLeast(0)
+        val mlp = mediaSlot.layoutParams as? ViewGroup.MarginLayoutParams ?: return
+        if (kotlin.math.abs(mlp.topMargin - wantTop) > 1 || kotlin.math.abs(mlp.bottomMargin - wantBot) > 1) {
+            mlp.topMargin = wantTop
+            mlp.bottomMargin = wantBot
+            mediaSlot.layoutParams = mlp
+        }
+    }
+
+    private fun scanAndHookMultiPhotoRecursive(
+        vg: ViewGroup,
+        stopAtContainer: ViewGroup?,
+        dp: Float,
+        depth: Int,
+        sideBySideRightW: Int = 0
+    ) {
+        if (depth > 6) return
+        val isSbs = activeConfig?.getMomentsPhotoLayout() == DxConfig.MOMENTS_PHOTO_SIDE_BY_SIDE
+        val radiusPx = (if (isSbs) 8f else 10f) * dp
+
+        val photoCfgSig = "${activeConfig?.getMomentsPhotoLayout()}:${activeConfig?.getMomentsMaxHorizontalPhotos()}:$sideBySideRightW"
         if (isMultiPhotoGrid(vg)) {
             ensureMultiPhotoGridHooked(vg.javaClass)
+            vg.setTag(TAG_KEY_SIDE_BY_SIDE_WIDTH, if (sideBySideRightW > 0) sideBySideRightW else null)
             applyRoundedCornersToPhotoChildren(vg, radiusPx)
             if (vg.getTag(TAG_KEY_MULTI_HOOKED) != true || vg.getTag(TAG_KEY_PHOTO_CFG_SIG) != photoCfgSig) {
                 vg.setTag(TAG_KEY_MULTI_HOOKED, true)
@@ -2182,6 +2770,7 @@ internal object MomentsCardEngine {
             val cn = child.javaClass.name
             if (child is ViewGroup && isMultiPhotoGrid(child)) {
                 ensureMultiPhotoGridHooked(child.javaClass)
+                child.setTag(TAG_KEY_SIDE_BY_SIDE_WIDTH, if (sideBySideRightW > 0) sideBySideRightW else null)
                 applyRoundedCornersToPhotoChildren(child, radiusPx)
                 if (child.getTag(TAG_KEY_MULTI_HOOKED) != true || child.getTag(TAG_KEY_PHOTO_CFG_SIG) != photoCfgSig) {
                     child.setTag(TAG_KEY_MULTI_HOOKED, true)
@@ -2192,24 +2781,24 @@ internal object MomentsCardEngine {
                 cn.contains("ImproveVideoFrameLayout") ||
                 cn.contains("FlexibleVideoView")
             ) {
-                compactSingleMediaBounds(child, stopAtContainer, isVideo = cn.contains("Video"), dp = dp)
-                applyRoundedOutline(child, radiusPx)
+                compactSingleMediaBounds(child, stopAtContainer, isVideo = cn.contains("Video"), dp = dp, sideBySideRightW = sideBySideRightW)
+                applyRoundedOutline(child, 10f * dp)
                 applyCenterCropRecursive(child)
             } else if (child is ImageView && !cn.contains("Avatar") && (cn.contains("MaskImage") || cn.contains("TagImage"))) {
-                compactSingleMediaBounds(child, stopAtContainer, isVideo = false, dp = dp)
-                applyRoundedOutline(child, radiusPx)
+                compactSingleMediaBounds(child, stopAtContainer, isVideo = false, dp = dp, sideBySideRightW = sideBySideRightW)
+                applyRoundedOutline(child, 10f * dp)
                 child.scaleType = ImageView.ScaleType.CENTER_CROP
             } else if (child is ViewGroup) {
                 if (cn.contains("RoundedCorner") || cn.contains("Media") || cn.contains("Finder")) {
-                    applyRoundedOutline(child, radiusPx)
+                    applyRoundedOutline(child, 10f * dp)
                     val lp = child.layoutParams
-                    val maxMediaH = (112f * dp).toInt()
+                    val maxMediaH = ((if (sideBySideRightW > 0) 152f else 112f) * dp).toInt()
                     if (lp != null && lp.height > maxMediaH) {
                         lp.height = maxMediaH
                         child.layoutParams = lp
                     }
                 }
-                scanAndHookMultiPhotoRecursive(child, stopAtContainer, dp, depth + 1)
+                scanAndHookMultiPhotoRecursive(child, stopAtContainer, dp, depth + 1, sideBySideRightW)
             }
         }
     }
@@ -2237,8 +2826,14 @@ internal object MomentsCardEngine {
         return false
     }
 
-    private fun compactSingleMediaBounds(v: View, stopAtContainer: ViewGroup?, isVideo: Boolean, dp: Float) {
-        if (activeConfig?.isMomentsCompactSingleMediaEnabled() == false) return
+    private fun compactSingleMediaBounds(
+        v: View,
+        stopAtContainer: ViewGroup?,
+        isVideo: Boolean,
+        dp: Float,
+        sideBySideRightW: Int = 0
+    ) {
+        if (sideBySideRightW <= 0 && activeConfig?.isMomentsCompactSingleMediaEnabled() == false) return
         val p1 = v.parent
         val p2 = p1?.parent
         if ((p1 != null && hookedMultiPhotoClasses.contains(p1.javaClass)) ||
@@ -2246,8 +2841,16 @@ internal object MomentsCardEngine {
         ) {
             return
         }
-        val targetH = ((if (isVideo) 88f else 82f) * dp).toInt()
-        val targetW = ((if (isVideo) 156f else 138f) * dp).toInt()
+        val targetW: Int
+        val targetH: Int
+        if (sideBySideRightW > 0) {
+            targetW = sideBySideRightW
+            targetH = (sideBySideRightW * (if (isVideo) 0.68f else 0.80f)).toInt()
+                .coerceIn((88f * dp).toInt(), (152f * dp).toInt())
+        } else {
+            targetH = ((if (isVideo) 88f else 82f) * dp).toInt()
+            targetW = ((if (isVideo) 156f else 138f) * dp).toInt()
+        }
         if (v.minimumHeight > targetH) {
             v.minimumHeight = 0
         }
@@ -2345,12 +2948,33 @@ internal object MomentsCardEngine {
                     return@hook chain.proceed()
                 }
 
-                val maxHorizontal = activeConfig?.getMomentsMaxHorizontalPhotos() ?: MAX_HORIZONTAL_PHOTOS
                 val dp = vg.resources.displayMetrics.density
                 val wSpec = (chain.args[0] as? Int) ?: 0
                 val availW = View.MeasureSpec.getSize(wSpec).takeIf { it > 0 }
                     ?: (vg.resources.displayMetrics.widthPixels - (48f * dp).toInt())
 
+                if (photoMode == DxConfig.MOMENTS_PHOTO_SIDE_BY_SIDE) {
+                    val taggedRightW = (vg.getTag(TAG_KEY_SIDE_BY_SIDE_WIDTH) as? Int)?.takeIf { it > 0 }
+                    val effectiveW = taggedRightW ?: availW
+                    val (cols, tileW, tileH, gapPx) = computeSideBySideGridSpec(effectiveW, total, taggedRightW != null, dp)
+                    val rows = (total + cols - 1) / cols
+                    val cwSpec = View.MeasureSpec.makeMeasureSpec(tileW, View.MeasureSpec.EXACTLY)
+                    val chSpec = View.MeasureSpec.makeMeasureSpec(tileH, View.MeasureSpec.EXACTLY)
+                    for (i in 0 until total) {
+                        val child = vg.getChildAt(i) ?: continue
+                        if (child.visibility != View.VISIBLE) child.visibility = View.VISIBLE
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && child.foreground is ExtraPhotosBadgeDrawable) {
+                            child.foreground = null
+                        }
+                        child.measure(cwSpec, chSpec)
+                    }
+                    val totalW = (tileW * cols + gapPx * (cols - 1)).coerceAtMost(effectiveW)
+                    val totalH = tileH * rows + gapPx * (rows - 1)
+                    setMeasured.invoke(vg, totalW, totalH)
+                    return@hook null
+                }
+
+                val maxHorizontal = activeConfig?.getMomentsMaxHorizontalPhotos() ?: MAX_HORIZONTAL_PHOTOS
                 val visCount = minOf(total, maxHorizontal)
                 val gapPx = (5f * dp).toInt()
                 val (tileW, tileH) = computeCompactHorizontalTileSize(availW, visCount, gapPx, dp)
@@ -2398,12 +3022,35 @@ internal object MomentsCardEngine {
                     return@hook res
                 }
 
-                val maxHorizontal = activeConfig?.getMomentsMaxHorizontalPhotos() ?: MAX_HORIZONTAL_PHOTOS
-                val visCount = minOf(total, maxHorizontal)
-                val gapPx = (5f * dp).toInt()
                 val l = (chain.args[1] as? Int) ?: 0
                 val r = (chain.args[3] as? Int) ?: vg.measuredWidth
                 val availW = (r - l).takeIf { it > 0 } ?: vg.measuredWidth
+
+                if (photoMode == DxConfig.MOMENTS_PHOTO_SIDE_BY_SIDE) {
+                    val taggedRightW = (vg.getTag(TAG_KEY_SIDE_BY_SIDE_WIDTH) as? Int)?.takeIf { it > 0 }
+                    val effectiveW = taggedRightW ?: availW
+                    val (cols, tileW, tileH, gapPx) = computeSideBySideGridSpec(effectiveW, total, taggedRightW != null, dp)
+                    val sbsRadiusPx = 8f * dp
+                    for (i in 0 until total) {
+                        val child = vg.getChildAt(i) ?: continue
+                        if (child.visibility != View.VISIBLE) child.visibility = View.VISIBLE
+                        val col = i % cols
+                        val row = i / cols
+                        val cx = col * (tileW + gapPx)
+                        val cy = row * (tileH + gapPx)
+                        child.layout(cx, cy, cx + tileW, cy + tileH)
+                        applyRoundedOutline(child, sbsRadiusPx)
+                        applyCenterCropRecursive(child)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && child.foreground is ExtraPhotosBadgeDrawable) {
+                            child.foreground = null
+                        }
+                    }
+                    return@hook null
+                }
+
+                val maxHorizontal = activeConfig?.getMomentsMaxHorizontalPhotos() ?: MAX_HORIZONTAL_PHOTOS
+                val visCount = minOf(total, maxHorizontal)
+                val gapPx = (5f * dp).toInt()
                 val (tileW, tileH) = computeCompactHorizontalTileSize(availW, visCount, gapPx, dp)
                 val extraCount = (total - maxHorizontal).coerceAtLeast(0)
 
@@ -2439,6 +3086,42 @@ internal object MomentsCardEngine {
             DxLog.i(TAG, "Hooked Moments horizontal <=5 photo strip on ${gridCls.name}")
         } catch (t: Throwable) {
             DxLog.w(TAG, "Failed hooking multi-photo grid ${gridCls.name}: ${t.message}")
+        }
+    }
+
+    private data class SideBySideGridSpec(
+        val cols: Int,
+        val tileW: Int,
+        val tileH: Int,
+        val gapPx: Int
+    )
+
+    private fun computeSideBySideGridSpec(
+        availW: Int,
+        total: Int,
+        isRightColumn: Boolean,
+        dp: Float
+    ): SideBySideGridSpec {
+        val gapPx = (4f * dp).toInt().coerceAtLeast(2)
+        val cols = when {
+            total <= 1 -> 1
+            total == 2 || total == 4 -> 2
+            else -> 3
+        }
+        return if (total <= 1) {
+            if (isRightColumn) {
+                val tw = availW.coerceAtLeast((80f * dp).toInt())
+                val th = (tw * 0.80f).toInt().coerceIn((88f * dp).toInt(), (152f * dp).toInt())
+                SideBySideGridSpec(1, tw, th, gapPx)
+            } else {
+                val tw = minOf(availW, (168f * dp).toInt()).coerceAtLeast((80f * dp).toInt())
+                val th = (tw * 0.78f).toInt().coerceIn((82f * dp).toInt(), (138f * dp).toInt())
+                SideBySideGridSpec(1, tw, th, gapPx)
+            }
+        } else {
+            val gridW = if (isRightColumn) availW else minOf(availW, (256f * dp).toInt())
+            val tile = ((gridW - gapPx * (cols - 1)) / cols).coerceAtLeast((36f * dp).toInt())
+            SideBySideGridSpec(cols, tile, tile, gapPx)
         }
     }
 
@@ -2724,6 +3407,14 @@ internal object MomentsCardEngine {
             mainHandler.post { dismissInteractionWindowNow() }
             mainHandler.postDelayed({ dismissInteractionWindowNow() }, 60L)
             mainHandler.postDelayed({ dismissInteractionWindowNow() }, 220L)
+            if (action == AutoAction.COMMENT) {
+                val ctx = trigger.context
+                ensureCommentFooterStyledForContext(ctx, forceScan = true)
+                mainHandler.post { ensureCommentFooterStyledForContext(ctx, forceScan = true) }
+                mainHandler.postDelayed({ ensureCommentFooterStyledForContext(ctx, forceScan = true) }, 60L)
+                mainHandler.postDelayed({ ensureCommentFooterStyledForContext(ctx, forceScan = true) }, 180L)
+                mainHandler.postDelayed({ ensureCommentFooterStyledForContext(ctx, forceScan = true) }, 380L)
+            }
             return
         }
 
@@ -2731,6 +3422,12 @@ internal object MomentsCardEngine {
         val delays = longArrayOf(0L, 16L, 45L, 100L)
         for (d in delays) {
             mainHandler.postDelayed({ tryConsumePendingPopupAction() }, d)
+        }
+        if (action == AutoAction.COMMENT) {
+            val ctx = trigger.context
+            for (d in longArrayOf(30L, 100L, 240L, 420L)) {
+                mainHandler.postDelayed({ ensureCommentFooterStyledForContext(ctx, forceScan = true) }, d)
+            }
         }
     }
 
@@ -2988,7 +3685,7 @@ internal object MomentsCardEngine {
     ) {
         for (i in 0 until itemView.childCount) {
             val c = itemView.getChildAt(i) ?: continue
-            if (c === state.headerRow || c === state.footerBar) continue
+            if (c === state.headerRow || c === state.footerBar || isProtectedCommentFooterView(c)) continue
             if (c is ViewGroup && c !== commentContainer) {
                 if (c.background != null && c.background !is MomentsCardDrawable) {
                     c.background = null
@@ -3018,13 +3715,72 @@ internal object MomentsCardEngine {
         return (alpha shl 24) or base
     }
 
-    private fun applyCircularOutline(v: View) {
-        if (v.getTag(TAG_KEY_PHOTO_OUTLINE) == "circle") return
-        v.outlineProvider = object : ViewOutlineProvider() {
-            override fun getOutline(view: View, outline: Outline) {
-                outline.setOval(0, 0, view.width, view.height)
+    private val momentsAvatarOutlineProvider = object : ViewOutlineProvider() {
+        override fun getOutline(view: View, outline: Outline) {
+            val w = view.width
+            val h = view.height
+            if (w <= 0 || h <= 0) return
+            val pct = (activeConfig?.getGlobalAvatarRadiusPct() ?: 50).coerceIn(0, 50)
+            val s = minOf(w, h)
+            val l = (w - s) / 2
+            val t = (h - s) / 2
+            outline.setRoundRect(l, t, l + s, t + s, s * (pct / 100f))
+        }
+    }
+
+    private fun applyLiveAvatarClip(iv: ImageView) {
+        val pct = (activeConfig?.getGlobalAvatarRadiusPct() ?: 50).coerceIn(0, 50)
+        if (iv is ClippedAvatarImageView) {
+            iv.setAvatarRadiusPct(pct)
+            return
+        }
+        if (iv.scaleType != ImageView.ScaleType.CENTER_CROP) {
+            iv.scaleType = ImageView.ScaleType.CENTER_CROP
+        }
+        if (iv.outlineProvider !== momentsAvatarOutlineProvider) {
+            iv.outlineProvider = momentsAvatarOutlineProvider
+        }
+        if (!iv.clipToOutline) {
+            iv.clipToOutline = true
+        }
+        val sig = (pct shl 20) xor (iv.width shl 10) xor iv.height xor (System.identityHashCode(iv.drawable) and 0x3FF)
+        if (iv.getTag(TAG_KEY_AVATAR_CLIP_SIG) != sig) {
+            iv.setTag(TAG_KEY_AVATAR_CLIP_SIG, sig)
+            iv.invalidateOutline()
+        }
+    }
+
+    private fun clipCardAvatarsRecursive(
+        node: View,
+        skipDxAvatar: View,
+        skipMediaContainer: View?,
+        depth: Int
+    ) {
+        if (depth > 5 || node === skipDxAvatar || node === skipMediaContainer) return
+        if (node is ImageView) {
+            val cn = node.javaClass.name
+            if (cn.contains("Avatar", ignoreCase = true) ||
+                node.contentDescription?.toString()?.contains("头像") == true
+            ) {
+                applyLiveAvatarClip(node)
+            }
+            return
+        }
+        if (node is ViewGroup) {
+            for (i in 0 until node.childCount) {
+                val c = node.getChildAt(i) ?: continue
+                clipCardAvatarsRecursive(c, skipDxAvatar, skipMediaContainer, depth + 1)
             }
         }
+    }
+
+    private fun applyCircularOutline(v: View) {
+        if (v is ImageView) {
+            applyLiveAvatarClip(v)
+            return
+        }
+        if (v.getTag(TAG_KEY_PHOTO_OUTLINE) == "circle") return
+        v.outlineProvider = momentsAvatarOutlineProvider
         v.clipToOutline = true
         v.setTag(TAG_KEY_PHOTO_OUTLINE, "circle")
     }
@@ -3058,6 +3814,168 @@ internal object MomentsCardEngine {
     private fun invokeSafe(m: Method?, target: Any): Any? {
         if (m == null) return null
         return try { m.invoke(target) } catch (_: Throwable) { null }
+    }
+
+    private class ClippedAvatarImageView(
+        context: Context,
+        initialRadiusPct: Int
+    ) : ImageView(context) {
+        var currentRadiusPct: Int = initialRadiusPct.coerceIn(0, 50)
+            private set
+        private val clipPath = Path()
+        private val clipRect = RectF()
+        private var pathW = 0
+        private var pathH = 0
+        private var pathPct = -1
+
+        init {
+            scaleType = ScaleType.CENTER_CROP
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    val w = view.width
+                    val h = view.height
+                    if (w <= 0 || h <= 0) return
+                    val s = minOf(w, h)
+                    val l = (w - s) / 2
+                    val t = (h - s) / 2
+                    outline.setRoundRect(l, t, l + s, t + s, s * (currentRadiusPct / 100f))
+                }
+            }
+            clipToOutline = true
+        }
+
+        fun setAvatarRadiusPct(pct: Int) {
+            val clamped = pct.coerceIn(0, 50)
+            if (currentRadiusPct != clamped) {
+                currentRadiusPct = clamped
+                pathPct = -1
+                if (!clipToOutline) clipToOutline = true
+                invalidateOutline()
+                invalidate()
+            } else if (!clipToOutline) {
+                clipToOutline = true
+                invalidateOutline()
+            }
+        }
+
+        override fun setImageDrawable(drawable: Drawable?) {
+            if (scaleType != ScaleType.CENTER_CROP) scaleType = ScaleType.CENTER_CROP
+            super.setImageDrawable(drawable)
+            if (!clipToOutline) clipToOutline = true
+            invalidateOutline()
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            rebuildClipPath(w, h)
+            invalidateOutline()
+        }
+
+        private fun rebuildClipPath(w: Int, h: Int) {
+            if (w <= 0 || h <= 0) return
+            if (pathW == w && pathH == h && pathPct == currentRadiusPct) return
+            pathW = w
+            pathH = h
+            pathPct = currentRadiusPct
+            val s = minOf(w, h).toFloat()
+            val l = (w - s) * 0.5f
+            val t = (h - s) * 0.5f
+            val r = s * (currentRadiusPct / 100f)
+            clipPath.reset()
+            clipRect.set(l, t, l + s, t + s)
+            if (currentRadiusPct >= 50) {
+                clipPath.addOval(clipRect, Path.Direction.CW)
+            } else if (currentRadiusPct > 0) {
+                clipPath.addRoundRect(clipRect, r, r, Path.Direction.CW)
+            } else {
+                clipPath.addRect(clipRect, Path.Direction.CW)
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width
+            val h = height
+            if (w > 0 && h > 0 && currentRadiusPct > 0) {
+                rebuildClipPath(w, h)
+                val save = canvas.save()
+                canvas.clipPath(clipPath)
+                super.onDraw(canvas)
+                canvas.restoreToCount(save)
+            } else {
+                super.onDraw(canvas)
+            }
+        }
+    }
+
+    private class SnsCommentFooterDrawable(
+        val fillColor: Int,
+        val borderColor: Int,
+        val borderWidthPx: Float
+    ) : Drawable() {
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = fillColor
+        }
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = borderColor
+        }
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            if (b.isEmpty) return
+            canvas.drawRect(b, fillPaint)
+            if (borderWidthPx > 0.1f) {
+                canvas.drawRect(
+                    b.left.toFloat(),
+                    b.top.toFloat(),
+                    b.right.toFloat(),
+                    b.top + borderWidthPx,
+                    borderPaint
+                )
+            }
+        }
+
+        override fun setAlpha(alpha: Int) { fillPaint.alpha = alpha }
+        override fun setColorFilter(cf: ColorFilter?) { fillPaint.colorFilter = cf }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.OPAQUE
+    }
+
+    private class SnsCommentInputPillDrawable(
+        val fillColor: Int,
+        val strokeColor: Int,
+        private val radiusPx: Float,
+        private val strokeWidthPx: Float
+    ) : Drawable() {
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = fillColor
+        }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = strokeColor
+            strokeWidth = strokeWidthPx
+        }
+        private val rect = RectF()
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            if (b.isEmpty) return
+            val inset = strokeWidthPx * 0.5f
+            rect.set(b.left + inset, b.top + inset, b.right - inset, b.bottom - inset)
+            if (rect.width() <= 0f || rect.height() <= 0f) return
+            val r = minOf(radiusPx, rect.height() * 0.5f)
+            canvas.drawRoundRect(rect, r, r, fillPaint)
+            if (strokeWidthPx > 0.1f) {
+                canvas.drawRoundRect(rect, r, r, strokePaint)
+            }
+        }
+
+        override fun setAlpha(alpha: Int) { fillPaint.alpha = alpha }
+        override fun setColorFilter(cf: ColorFilter?) { fillPaint.colorFilter = cf }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
     private class MomentsCardDrawable(

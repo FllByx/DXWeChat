@@ -29,6 +29,9 @@ object ChatVisualEffectsEngine {
     @Volatile private var hooksInstalled: Boolean = false
     @Volatile private var animPlayingField: Field? = null
 
+    private fun currentBubbleSpeedScale(): Float =
+        ((configRef?.getBubbleAnimSpeedPct() ?: 100) / 100f).coerceIn(0.4f, 2.5f)
+
     internal fun isTypingIndicatorText(text: CharSequence?): Boolean {
         if (text == null) return false
         val len = text.length
@@ -40,9 +43,13 @@ object ChatVisualEffectsEngine {
             s.contains("Typing", ignoreCase = true)
     }
 
-    internal fun evalVoiceEqualizerBars(timeMs: Long, barCount: Int = 7): FloatArray {
+    internal fun evalVoiceEqualizerBars(
+        timeMs: Long,
+        barCount: Int = 7,
+        speedScale: Float = 1f
+    ): FloatArray {
         val out = FloatArray(barCount)
-        val t = timeMs / 1000.0
+        val t = (timeMs / 1000.0) * speedScale.coerceIn(0.4f, 2.5f).toDouble()
         for (i in 0 until barCount) {
             val phase = i * 0.85
             val wave1 = 0.5 + 0.5 * sin(t * 7.2 + phase)
@@ -55,8 +62,13 @@ object ChatVisualEffectsEngine {
         return out
     }
 
-    internal fun evalTypingDotWave(timeMs: Long, dotIndex: Int): Pair<Float, Float> {
-        val phase = (timeMs / 160.0) - dotIndex * (2.0 * PI / 3.0)
+    internal fun evalTypingDotWave(
+        timeMs: Long,
+        dotIndex: Int,
+        speedScale: Float = 1f
+    ): Pair<Float, Float> {
+        val scaledTime = timeMs * speedScale.coerceIn(0.4f, 2.5f).toDouble()
+        val phase = (scaledTime / 160.0) - dotIndex * (2.0 * PI / 3.0)
         val s = sin(phase).toFloat()
         val offset = -s
         val alpha = 0.40f + 0.60f * ((s + 1f) * 0.5f)
@@ -188,6 +200,8 @@ object ChatVisualEffectsEngine {
         }
         private var attached = false
         private var running = false
+        private var lastTickMs = 0L
+        private var phaseMs = 0.0
         private val ticker = Runnable { tick() }
 
         fun start() {
@@ -202,6 +216,7 @@ object ChatVisualEffectsEngine {
             }
             if (!running) {
                 running = true
+                lastTickMs = SystemClock.uptimeMillis()
                 tv.postOnAnimation(ticker)
             }
         }
@@ -225,6 +240,10 @@ object ChatVisualEffectsEngine {
                 stopAndDetach()
                 return
             }
+            val now = SystemClock.uptimeMillis()
+            val dt = (now - lastTickMs).coerceIn(0L, 64L)
+            lastTickMs = now
+            phaseMs += dt * currentBubbleSpeedScale().toDouble()
             setBounds(0, 0, tv.width, tv.height)
             invalidateSelf()
             tv.postOnAnimation(ticker)
@@ -241,13 +260,13 @@ object ChatVisualEffectsEngine {
             }
             val startX = (tv.paddingLeft + textW + 8f * dp).coerceAtMost(tv.width - 28f * dp)
             val centerY = tv.height * 0.54f
-            val now = SystemClock.uptimeMillis()
+            val animMs = phaseMs.toLong()
             val dotR = 2.6f * dp
             val spacing = 7.5f * dp
             val amp = 2.6f * dp
 
             for (i in 0 until 3) {
-                val (offsetNorm, alpha) = evalTypingDotWave(now, i)
+                val (offsetNorm, alpha) = evalTypingDotWave(animMs, i)
                 paint.color = accentColor
                 paint.alpha = (255 * alpha).toInt().coerceIn(0, 255)
                 canvas.drawCircle(startX + i * spacing, centerY + offsetNorm * amp, dotR, paint)
@@ -275,10 +294,13 @@ object ChatVisualEffectsEngine {
         private var attached = false
         private var running = false
         private var lastHeartbeatMs = SystemClock.uptimeMillis()
+        private var lastTickMs = 0L
+        private var phaseMs = 0.0
         private val ticker = Runnable { tick() }
 
         fun start() {
-            lastHeartbeatMs = SystemClock.uptimeMillis()
+            val now = SystemClock.uptimeMillis()
+            lastHeartbeatMs = now
             val host = hostRef.get() ?: return
             if (!attached) {
                 attached = true
@@ -290,6 +312,7 @@ object ChatVisualEffectsEngine {
             }
             if (!running) {
                 running = true
+                lastTickMs = now
                 host.postOnAnimation(ticker)
             }
         }
@@ -315,11 +338,15 @@ object ChatVisualEffectsEngine {
         private fun tick() {
             val host = hostRef.get()
             val av = animRef.get()
-            val stale = (SystemClock.uptimeMillis() - lastHeartbeatMs) > 900L
+            val now = SystemClock.uptimeMillis()
+            val stale = (now - lastHeartbeatMs) > 900L
             if (!running || host == null || av == null || !host.isAttachedToWindow || !av.isShown || stale) {
                 stopAndDetach()
                 return
             }
+            val dt = (now - lastTickMs).coerceIn(0L, 64L)
+            lastTickMs = now
+            phaseMs += dt * currentBubbleSpeedScale().toDouble()
             setBounds(0, 0, host.width, host.height)
             invalidateSelf()
             host.postOnAnimation(ticker)
@@ -330,7 +357,7 @@ object ChatVisualEffectsEngine {
             if (host.width <= 0 || host.height <= 0) return
             val dp = host.resources.displayMetrics.density
             val barCount = 7
-            val bars = evalVoiceEqualizerBars(SystemClock.uptimeMillis(), barCount)
+            val bars = evalVoiceEqualizerBars(phaseMs.toLong(), barCount)
             val barW = 2.4f * dp
             val gap = 3.2f * dp
             val totalW = barCount * barW + (barCount - 1) * gap

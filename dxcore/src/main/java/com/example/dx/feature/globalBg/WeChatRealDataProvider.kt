@@ -3,6 +3,7 @@ package com.example.dx.feature.globalBg
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -21,7 +22,6 @@ import android.view.KeyEvent
 import android.view.ViewGroup
 import com.example.dx.anchor.ModuleAssetLoader
 import com.example.dx.infra.DxLog
-
 import com.example.dx.ui.SettingsEntry
 import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
@@ -116,7 +116,6 @@ internal object WeChatRealDataProvider {
     @Volatile private var hostClassLoader: ClassLoader? = null
 
     fun resolveTagCandidates(tag: String): List<String> {
-
         return tagMap[tag].orEmpty()
     }
     fun currentHostClassLoader(): ClassLoader? = hostClassLoader
@@ -169,6 +168,7 @@ internal object WeChatRealDataProvider {
     private val contactDisplayCache = java.util.concurrent.ConcurrentHashMap<String, ContactDisplayInfo>()
     @Volatile private var cachedContactDb: Any? = null
     @Volatile private var cachedContactRawQuery: Method? = null
+    @Volatile private var cachedManifestActivities: Set<String>? = null
 
     fun init(assetLoader: ModuleAssetLoader?, classLoader: ClassLoader?) {
         if (classLoader != null) hostClassLoader = classLoader
@@ -210,23 +210,88 @@ internal object WeChatRealDataProvider {
         return null
     }
 
+    private fun getDeclaredWeChatActivities(ctx: Context): Set<String> {
+        cachedManifestActivities?.let { return it }
+        return try {
+            val pkg = ctx.packageName
+            val pm = ctx.packageManager
+            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(PackageManager.GET_ACTIVITIES.toLong()))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(pkg, PackageManager.GET_ACTIVITIES)
+            }
+            val activities = pkgInfo?.activities
+            if (activities.isNullOrEmpty()) {
+                emptySet()
+            } else {
+                val out = LinkedHashSet<String>(activities.size)
+                for (info in activities) {
+                    val raw = info.name ?: continue
+                    val full = if (raw.startsWith(".")) pkg + raw else raw
+                    out.add(full)
+                }
+                cachedManifestActivities = out
+                out
+            }
+        } catch (t: Throwable) {
+            DxLog.d(TAG, "getDeclaredWeChatActivities failed: ${t.message}")
+            emptySet()
+        }
+    }
+
+    private fun isActivityDeclaredInManifest(ctx: Context, clsName: String): Boolean {
+        val declared = getDeclaredWeChatActivities(ctx)
+        if (declared.isNotEmpty()) {
+            return clsName in declared
+        }
+        return try {
+            val intent = Intent().setClassName(ctx.packageName, clsName)
+            ctx.packageManager.resolveActivity(intent, 0) != null
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
     fun openOtherDevicesPage(activity: Activity) {
-        if (startWeChatPluginActivity(
-                activity,
-                "webwx",
-                ".ui.LoginDeviceListUI",
-                "com.tencent.mm.plugin.webwx.ui.LoginDeviceListUI",
-                "com.tencent.mm.plugin.webwx.ui.WebWXLogoutUI"
+        val declared = getDeclaredWeChatActivities(activity)
+        val ordered = LinkedHashSet<String>()
+
+        val preferred = listOf(
+            "com.tencent.mm.plugin.webwx.ui.WebWXLogoutUI",
+            "com.tencent.mm.plugin.webwx.ui.ExtDeviceWXLoginUI",
+            "com.tencent.mm.plugin.webwx.ui.LoginDeviceListUI",
+            "com.tencent.mm.plugin.exdevice.ui.ExdeviceManageDeviceUI"
+        )
+        for (c in preferred) {
+            if (declared.isEmpty() || c in declared) ordered.add(c)
+        }
+
+        if (declared.isNotEmpty()) {
+            val dynamicHits = declared.filter { name ->
+                name.contains("WebWXLogout", ignoreCase = true) ||
+                    name.contains("LoginDevice", ignoreCase = true) ||
+                    name.contains("OnlineDevice", ignoreCase = true) ||
+                    (name.contains(".webwx.", ignoreCase = true) && name.contains("Device", ignoreCase = true))
+            }.sortedWith(
+                compareByDescending<String> { it.contains(".plugin.webwx.", ignoreCase = true) }
+                    .thenByDescending { it.contains("Logout", ignoreCase = true) || it.contains("LoginDevice", ignoreCase = true) }
+                    .thenBy { it.length }
             )
-        ) {
+            ordered.addAll(dynamicHits)
+        }
+
+        val primaryWebWx = ordered.firstOrNull { it.startsWith("com.tencent.mm.plugin.webwx.ui.") }
+        if (primaryWebWx != null) {
+            val suffix = primaryWebWx.removePrefix("com.tencent.mm.plugin.webwx")
+            if (startWeChatPluginActivity(activity, "webwx", suffix, *ordered.toTypedArray())) {
+                return
+            }
+        }
+        if (ordered.isNotEmpty() && startWeChatActivity(activity, *ordered.toTypedArray())) {
             return
         }
-        startWeChatActivity(
-            activity,
-            "com.tencent.mm.plugin.webwx.ui.LoginDeviceListUI",
-            "com.tencent.mm.plugin.webwx.ui.WebWXLogoutUI",
-            "com.tencent.mm.plugin.webwx.ui.ExtDeviceWXLoginUI"
-        )
+        DxLog.w(TAG, "openOtherDevicesPage: no declared device login activity found (manifestSize=${declared.size})")
     }
 
     fun updateFromMeTab(nickname: String?, avatarDrawable: Drawable?) {
@@ -1844,6 +1909,10 @@ internal object WeChatRealDataProvider {
         val cl = hostClassLoader ?: activity.classLoader
         for (clsName in candidateClassNames) {
             try {
+                if (!isActivityDeclaredInManifest(activity, clsName)) {
+                    DxLog.d(TAG, "startWeChatActivityWithExtras($clsName) skipped: not declared in manifest")
+                    continue
+                }
                 Class.forName(clsName, false, cl)
                 val intent = Intent().apply {
                     setClassName(activity.packageName, clsName)
@@ -1863,6 +1932,10 @@ internal object WeChatRealDataProvider {
         val cl = hostClassLoader ?: activity.classLoader
         for (clsName in candidateClassNames) {
             try {
+                if (!isActivityDeclaredInManifest(activity, clsName)) {
+                    DxLog.d(TAG, "startWeChatActivity($clsName) skipped: not declared in manifest")
+                    continue
+                }
                 Class.forName(clsName, false, cl)
                 val intent = Intent().apply {
                     setClassName(activity.packageName, clsName)
@@ -1920,7 +1993,6 @@ internal object WeChatRealDataProvider {
     }
 
     private fun findClassesForTag(shortTag: String): List<String> {
-
         val exact = tagMap["MicroMsg.$shortTag"]
         if (!exact.isNullOrEmpty()) return exact
         val result = ArrayList<String>()

@@ -77,6 +77,12 @@ object ChatInputEffectsEngine {
 
     private val animatedMsgIds = LinkedHashSet<Long>()
 
+    private fun scaleBubbleDuration(baseMs: Long): Long =
+        configRef?.scaleBubbleAnimDuration(baseMs) ?: baseMs
+
+    private fun currentBubbleSpeedScale(): Float =
+        ((configRef?.getBubbleAnimSpeedPct() ?: 100) / 100f).coerceIn(0.4f, 2.5f)
+
     fun notifySendButtonTapped() {
         val now = SystemClock.uptimeMillis()
         lastSendButtonTapMs = now
@@ -273,9 +279,14 @@ object ChatInputEffectsEngine {
         }
     }
 
-    internal fun stepParticles(particles: MutableList<ShatterParticle>, dtMs: Float, dp: Float) {
+    internal fun stepParticles(
+        particles: MutableList<ShatterParticle>,
+        dtMs: Float,
+        dp: Float,
+        speedScale: Float = 1f
+    ) {
         if (particles.isEmpty()) return
-        val clampedDt = dtMs.coerceIn(1f, 48f)
+        val clampedDt = dtMs.coerceIn(1f, 48f) * speedScale.coerceIn(0.4f, 2.5f)
         val dtSec = clampedDt / 1000f
         val drag = 0.89.pow((clampedDt / 16.6667f).toDouble()).toFloat()
         val gravityPx = 48f * dp
@@ -665,7 +676,7 @@ object ChatInputEffectsEngine {
         row.scaleY = 0.68f
 
         val anim = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 360L
+            duration = scaleBubbleDuration(360L)
             interpolator = LinearInterpolator()
             addUpdateListener { a ->
                 val t = a.animatedValue as Float
@@ -752,11 +763,11 @@ object ChatInputEffectsEngine {
         if (isBubbleOnly && avatarView != null && avatarView.visibility == View.VISIBLE) {
             avatarView.alpha = 0.25f
             avatarView.animate().cancel()
-            avatarView.animate().alpha(1f).setDuration(220L).start()
+            avatarView.animate().alpha(1f).setDuration(scaleBubbleDuration(220L)).start()
         }
 
         val anim = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 350L
+            duration = scaleBubbleDuration(350L)
             interpolator = LinearInterpolator()
             addUpdateListener { a ->
                 val t = a.animatedValue as Float
@@ -809,8 +820,8 @@ object ChatInputEffectsEngine {
         row.scaleY = 0.88f
         row.translationY = 18f * dp
         val anim = ValueAnimator.ofFloat(0f, 1f).apply {
-            startDelay = 120L
-            duration = 280L
+            startDelay = scaleBubbleDuration(120L)
+            duration = scaleBubbleDuration(280L)
             interpolator = LinearInterpolator()
             addUpdateListener { a ->
                 val t = a.animatedValue as Float
@@ -1175,6 +1186,10 @@ object ChatInputEffectsEngine {
 
                     if (capped.isNotEmpty()) {
                         val now = SystemClock.uptimeMillis()
+                        val popDurationMs = cfg.scaleBubbleAnimDuration(POP_DURATION_MS)
+                        val popStaggerMs = ((POP_STAGGER_MS * 100f) / cfg.getBubbleAnimSpeedPct().coerceIn(40, 250))
+                            .toLong()
+                            .coerceIn(8L, 60L)
                         capped.forEachIndexed { idx, (absStart, absEnd) ->
                             val glyphText = editable.subSequence(absStart, absEnd).toString()
                             val span = TransparentMaskSpan(now)
@@ -1184,8 +1199,8 @@ object ChatInputEffectsEngine {
                                     ActivePopGlyph(
                                         text = glyphText,
                                         span = span,
-                                        startTimeMs = now + idx * POP_STAGGER_MS,
-                                        durationMs = POP_DURATION_MS
+                                        startTimeMs = now + idx * popStaggerMs,
+                                        durationMs = popDurationMs
                                     )
                                 )
                             } catch (_: Throwable) {
@@ -1414,7 +1429,12 @@ object ChatInputEffectsEngine {
             lastFrameMs = now
 
             if (particles.isNotEmpty()) {
-                stepParticles(particles, dtMs, et.resources.displayMetrics.density)
+                stepParticles(
+                    particles = particles,
+                    dtMs = dtMs,
+                    dp = et.resources.displayMetrics.density,
+                    speedScale = currentBubbleSpeedScale()
+                )
             }
 
             val editable = et.text
@@ -1423,7 +1443,7 @@ object ChatInputEffectsEngine {
                 val g = it.next()
                 val spanStart = editable?.getSpanStart(g.span) ?: -1
                 val elapsed = now - g.startTimeMs
-                val expired = (now - g.span.createdAtMs) > (POP_DURATION_MS + MAX_POP_CHARS_PER_EVENT * POP_STAGGER_MS + 250L)
+                val expired = (now - g.span.createdAtMs) > (g.durationMs + MAX_POP_CHARS_PER_EVENT * 60L + 350L)
                 if (spanStart < 0 || elapsed >= g.durationMs || expired) {
                     try {
                         editable?.removeSpan(g.span)
@@ -1637,7 +1657,7 @@ object ChatInputEffectsEngine {
             setBounds(0, 0, root.width, root.height)
             root.overlay.add(this)
             ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 520L
+                duration = scaleBubbleDuration(520L)
 
                 interpolator = LinearInterpolator()
                 addUpdateListener { anim ->

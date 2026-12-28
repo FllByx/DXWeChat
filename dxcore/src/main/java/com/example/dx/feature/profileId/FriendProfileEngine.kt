@@ -126,7 +126,7 @@ internal object FriendProfileEngine {
         val topBarBackBtn: View,
         val topBarMorePill: LinearLayout,
         val topBarStarBadge: View,
-        val avatarIv: ImageView,
+        val avatarIv: ClippedAvatarImageView,
         val avatarRing: FrameLayout,
         val displayNameTv: TextView,
         val nameStarBadge: View,
@@ -377,27 +377,28 @@ internal object FriendProfileEngine {
         }
 
         val avatarSize = dpPx(88f)
+        val avPct = config.getGlobalAvatarRadiusPct().coerceIn(0, 50)
         val avatarRing = FrameLayout(activity).apply {
             setPadding(dpPx(3f), dpPx(3f), dpPx(3f), dpPx(3f))
             elevation = dp * 4f
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    val w = view.width
+                    val h = view.height
+                    if (w <= 0 || h <= 0) return
+                    val pct = (configRef?.getGlobalAvatarRadiusPct() ?: avPct).coerceIn(0, 50)
+                    val s = min(w, h)
+                    val l = (w - s) / 2
+                    val t = (h - s) / 2
+                    outline.setRoundRect(l, t, l + s, t + s, s * (pct / 100f))
+                }
+            }
+            clipToOutline = true
             layoutParams = LinearLayout.LayoutParams(avatarSize + dpPx(6f), avatarSize + dpPx(6f)).apply {
                 topMargin = dpPx(6f)
             }
         }
-        val avPct = com.example.dx.feature.globalBg.GlobalBgFeature.cachedGlobalAvatarRadiusPct.coerceIn(0, 50)
-        val avatarIv = ImageView(activity).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(view: View, outline: Outline) {
-                    if (avPct >= 49) {
-                        outline.setOval(0, 0, view.width, view.height)
-                    } else {
-                        val r = minOf(view.width, view.height) * (avPct / 100f)
-                        outline.setRoundRect(0, 0, view.width, view.height, r)
-                    }
-                }
-            }
-            clipToOutline = true
+        val avatarIv = ClippedAvatarImageView(activity, avPct).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -796,13 +797,14 @@ internal object FriendProfileEngine {
     ) {
         val opPct = config.getMomentsCardOpacityPct().coerceIn(15, 100)
         val strokeLvl = config.getDotLineStrokeLevel().coerceIn(0, 2)
+        val avPct = config.getGlobalAvatarRadiusPct().coerceIn(0, 50)
         val primary = scheme?.primary ?: if (isDark) 0xFFF2F4F8.toInt() else 0xFF14161B.toInt()
         val onPrimary = scheme?.onPrimary ?: if (isDark) 0xFF111318.toInt() else Color.WHITE
         val onSurface = scheme?.onSurface ?: if (isDark) 0xFFF3F5F8.toInt() else 0xFF111318.toInt()
         val onSurfaceVar = scheme?.onSurfaceVariant ?: if (isDark) 0xFF96A0B0.toInt() else 0xFF666E7C.toInt()
         val cardBase = scheme?.cardSurface ?: if (isDark) 0xFF181B22.toInt() else 0xFFFFFFFF.toInt()
         val outlineBase = scheme?.outlineVariant ?: if (isDark) 0xFF2E3442.toInt() else 0xFFD5DCE6.toInt()
-        val themeHash = (opPct * 31) xor (strokeLvl * 97) xor primary xor onSurface xor cardBase xor (if (isDark) 1 else 0)
+        val themeHash = (opPct * 31) xor (strokeLvl * 97) xor (avPct * 131) xor primary xor onSurface xor cardBase xor (if (isDark) 1 else 0)
         if (state.activeThemeHash == themeHash) return
         state.activeThemeHash = themeHash
 
@@ -834,10 +836,17 @@ internal object FriendProfileEngine {
         }
 
         state.avatarRing.background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
+            if (avPct >= 49) {
+                shape = GradientDrawable.OVAL
+            } else {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = (94f * dp) * (avPct / 100f)
+            }
             setColor(withAlpha(cardBase, 0xCC))
             setStroke(max(2, (dp * 1.5f).roundToInt()), withAlpha(outlineBase, 0x90))
         }
+        state.avatarRing.invalidateOutline()
+        state.avatarIv.setAvatarRadiusPct(avPct)
 
         state.displayNameTv.setTextColor(onSurface)
         state.remarkLineTv.setTextColor(onSurfaceVar)
@@ -1085,6 +1094,8 @@ internal object FriendProfileEngine {
         }
         suppressNativeChrome(state)
 
+        val liveAvPct = (configRef?.getGlobalAvatarRadiusPct() ?: 50).coerceIn(0, 50)
+        state.avatarIv.setAvatarRadiusPct(liveAvPct)
         if (data.avatarBitmap != null && data.avatarSourceId != state.lastAvatarId) {
             state.lastAvatarId = data.avatarSourceId
             state.avatarIv.setImageBitmap(data.avatarBitmap)
@@ -2123,6 +2134,103 @@ internal object FriendProfileEngine {
             setColor(fillColor)
             if (strokeWidthPx > 0 && Color.alpha(strokeColor) > 0) {
                 setStroke(strokeWidthPx, strokeColor)
+            }
+        }
+    }
+
+    private class ClippedAvatarImageView(
+        context: Context,
+        initialRadiusPct: Int
+    ) : ImageView(context) {
+        private var radiusPct: Int = initialRadiusPct.coerceIn(0, 50)
+        private val clipPath = Path()
+        private val clipRect = RectF()
+        private var pathW = 0
+        private var pathH = 0
+        private var pathPct = -1
+
+        init {
+            scaleType = ScaleType.CENTER_CROP
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    val w = view.width
+                    val h = view.height
+                    if (w <= 0 || h <= 0) return
+                    val s = min(w, h)
+                    val l = (w - s) / 2
+                    val t = (h - s) / 2
+                    outline.setRoundRect(l, t, l + s, t + s, s * (radiusPct / 100f))
+                }
+            }
+            clipToOutline = true
+        }
+
+        fun setAvatarRadiusPct(pct: Int) {
+            val clamped = pct.coerceIn(0, 50)
+            if (radiusPct != clamped) {
+                radiusPct = clamped
+                pathPct = -1
+                if (!clipToOutline) clipToOutline = true
+                invalidateOutline()
+                invalidate()
+            } else if (!clipToOutline) {
+                clipToOutline = true
+                invalidateOutline()
+            }
+        }
+
+        override fun setImageBitmap(bm: Bitmap?) {
+            if (scaleType != ScaleType.CENTER_CROP) scaleType = ScaleType.CENTER_CROP
+            super.setImageBitmap(bm)
+            if (!clipToOutline) clipToOutline = true
+            invalidateOutline()
+        }
+
+        override fun setImageDrawable(drawable: Drawable?) {
+            if (scaleType != ScaleType.CENTER_CROP) scaleType = ScaleType.CENTER_CROP
+            super.setImageDrawable(drawable)
+            if (!clipToOutline) clipToOutline = true
+            invalidateOutline()
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            rebuildClipPath(w, h)
+            invalidateOutline()
+        }
+
+        private fun rebuildClipPath(w: Int, h: Int) {
+            if (w <= 0 || h <= 0) return
+            if (pathW == w && pathH == h && pathPct == radiusPct) return
+            pathW = w
+            pathH = h
+            pathPct = radiusPct
+            val s = min(w, h).toFloat()
+            val l = (w - s) * 0.5f
+            val t = (h - s) * 0.5f
+            val r = s * (radiusPct / 100f)
+            clipPath.reset()
+            clipRect.set(l, t, l + s, t + s)
+            if (radiusPct >= 50) {
+                clipPath.addOval(clipRect, Path.Direction.CW)
+            } else if (radiusPct > 0) {
+                clipPath.addRoundRect(clipRect, r, r, Path.Direction.CW)
+            } else {
+                clipPath.addRect(clipRect, Path.Direction.CW)
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width
+            val h = height
+            if (w > 0 && h > 0 && radiusPct > 0) {
+                rebuildClipPath(w, h)
+                val save = canvas.save()
+                canvas.clipPath(clipPath)
+                super.onDraw(canvas)
+                canvas.restoreToCount(save)
+            } else {
+                super.onDraw(canvas)
             }
         }
     }

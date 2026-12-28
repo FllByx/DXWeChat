@@ -25,8 +25,8 @@ import com.example.dx.feature.FeatureManager
 import com.example.dx.feature.globalBg.GlobalBgFeature
 import com.example.dx.infra.DxHooker
 import com.example.dx.infra.DxLog
-
 import com.example.dx.ui.panel.DxOnboardingDialog
+import com.example.dx.ui.panel.DxOpeningAnimationOverlay
 import com.example.dx.ui.panel.DxPanelDialog
 import com.example.dx.ui.panel.MiuiIcons
 import java.lang.reflect.Constructor
@@ -178,11 +178,23 @@ object SettingsEntry {
                         return@registerOnResume
                     }
                     if (fm != null) {
-
+                        if (!fm.config.isDisclaimerAccepted()) {
+                            fm.config.setDisclaimerAccepted(true)
+                        }
+                        if (DxOpeningAnimationOverlay.shouldAutoPlay(fm.config)) {
+                            activity.window?.decorView?.postDelayed({
+                                try {
+                                    if (!activity.isFinishing && !activity.isDestroyed) {
+                                        DxOpeningAnimationOverlay.playIfNeeded(activity, fm) {
+                                            if (!activity.isFinishing && !activity.isDestroyed) {
+                                                DxOnboardingDialog.showIfNeeded(activity, fm)
+                                            }
+                                        }
+                                    }
                                 } catch (t: Throwable) {
-                                    DxLog.e(TAG, "Disclaimer postDelayed failed: ${t.message}", t)
+                                    DxLog.e(TAG, "Opening animation postDelayed failed: ${t.message}", t)
                                 }
-                            }, 350L)
+                            }, 360L)
                         } else if (!fm.config.isOnboardingCompleted()) {
                             activity.window?.decorView?.postDelayed({
                                 try {

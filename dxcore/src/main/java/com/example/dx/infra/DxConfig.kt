@@ -71,6 +71,8 @@ class DxConfig(private val store: ConfigStore) {
     companion object {
         const val SCHEMA_VERSION = 1
         const val CURRENT_ONBOARDING_VERSION = 1
+        const val CURRENT_OPENING_ANIM_VERSION = 3
+        const val CURRENT_RELEASE_MIGRATION_CODE = 1032
         const val PREFS_NAME = "dx_config"
         const val THEME_GLASS = "glass"
         const val THEME_DARK_CARD = "dark_card"
@@ -96,6 +98,16 @@ class DxConfig(private val store: ConfigStore) {
 
         const val MOMENTS_PHOTO_HORIZONTAL = "horizontal"
         const val MOMENTS_PHOTO_GRID = "grid"
+        const val MOMENTS_PHOTO_SIDE_BY_SIDE = "side_by_side"
+
+        const val RED_PACKET_STYLE_SOLID = "solid"
+        const val RED_PACKET_STYLE_TRANSPARENT = "transparent"
+
+        const val OPENING_ANIM_CONSTELLATION = "constellation"
+        const val OPENING_ANIM_DOT_FUSION = "dot_fusion"
+        const val OPENING_ANIM_AURORA_PRISM = "aurora_prism"
+        const val OPENING_ANIM_SPARK_BLOOM = "spark_bloom"
+        const val OPENING_ANIM_OFF = "off"
 
         const val MONET_MODE_DARK = "dark"
         const val MONET_MODE_LIGHT = "light"
@@ -198,6 +210,21 @@ class DxConfig(private val store: ConfigStore) {
             ME_HUB_CARD_ANNIVERSARY,
             ME_HUB_CARD_NOTES
         )
+
+        val UNIFIED_ALL_CARDS: List<Pair<String, String>> = listOf(
+            M1_CARD_FLIP to "天气与收支翻折卡",
+            M1_CARD_WALLET to "微信资产卡片",
+            M1_CARD_QUICK_RAIL to "高频快捷栏",
+            M1_CARD_MOMENTS_DX to "朋友圈与 DX 入口",
+            M1_CARD_UTILITY_GRID to "实用工具矩阵",
+            ME_HUB_CARD_SCHEDULE to "今日课程表",
+            ME_HUB_CARD_PICKUP to "快递取件码",
+            ME_HUB_CARD_ANNIVERSARY to "纪念日倒数",
+            ME_HUB_CARD_NOTES to "极简随记"
+        )
+        val UNIFIED_ALL_CARD_IDS: List<String> = UNIFIED_ALL_CARDS.map { it.first }
+        fun cardDisplayName(id: String): String =
+            UNIFIED_ALL_CARDS.firstOrNull { it.first == id }?.second ?: id
 
         const val BANNER_STYLE_BAR = "bar"
         const val BANNER_STYLE_CAPSULE = "capsule"
@@ -656,13 +683,85 @@ class DxConfig(private val store: ConfigStore) {
 
     fun getMomentsPhotoLayout(): String {
         val raw = store.getString("ui.momentsPhotoLayout", MOMENTS_PHOTO_HORIZONTAL)
-        return if (raw == MOMENTS_PHOTO_GRID) MOMENTS_PHOTO_GRID else MOMENTS_PHOTO_HORIZONTAL
+        return when (raw) {
+            MOMENTS_PHOTO_GRID, MOMENTS_PHOTO_SIDE_BY_SIDE -> raw
+            else -> MOMENTS_PHOTO_HORIZONTAL
+        }
     }
 
     fun setMomentsPhotoLayout(mode: String) {
+        val norm = when (mode) {
+            MOMENTS_PHOTO_GRID, MOMENTS_PHOTO_SIDE_BY_SIDE -> mode
+            else -> MOMENTS_PHOTO_HORIZONTAL
+        }
+        store.putString("ui.momentsPhotoLayout", norm)
+    }
+
+    fun getRedPacketCardStyle(): String {
+        val raw = store.getString("ui.redPacketCardStyle", RED_PACKET_STYLE_SOLID)
+        return if (raw == RED_PACKET_STYLE_TRANSPARENT) RED_PACKET_STYLE_TRANSPARENT else RED_PACKET_STYLE_SOLID
+    }
+
+    fun setRedPacketCardStyle(style: String) {
         store.putString(
-            "ui.momentsPhotoLayout",
-            if (mode == MOMENTS_PHOTO_GRID) MOMENTS_PHOTO_GRID else MOMENTS_PHOTO_HORIZONTAL
+            "ui.redPacketCardStyle",
+            if (style == RED_PACKET_STYLE_TRANSPARENT) RED_PACKET_STYLE_TRANSPARENT else RED_PACKET_STYLE_SOLID
+        )
+    }
+
+    fun isRedPacketTransparentEnabled(): Boolean =
+        getRedPacketCardStyle() == RED_PACKET_STYLE_TRANSPARENT
+
+    fun getUiScalePct(): Int = store.getInt("ui.scalePct", 100).coerceIn(80, 125)
+    fun setUiScalePct(pct: Int) = store.putInt("ui.scalePct", pct.coerceIn(80, 125))
+    fun uiScaleFactor(): Float = getUiScalePct() / 100f
+
+    fun getFontScalePct(): Int = store.getInt("ui.fontScalePct", 100).coerceIn(80, 130)
+    fun setFontScalePct(pct: Int) = store.putInt("ui.fontScalePct", pct.coerceIn(80, 130))
+    fun fontScaleFactor(): Float = getFontScalePct() / 100f
+
+    fun getBubbleAnimSpeedPct(): Int = store.getInt("ui.anim.bubbleSpeedPct", 100).coerceIn(40, 250)
+    fun setBubbleAnimSpeedPct(pct: Int) = store.putInt("ui.anim.bubbleSpeedPct", pct.coerceIn(40, 250))
+    fun scaleBubbleAnimDuration(baseMs: Long): Long =
+        ((baseMs * 100f) / getBubbleAnimSpeedPct().coerceIn(40, 250)).toLong().coerceIn(40L, 2400L)
+
+    fun getChatTransitionSpeedPct(): Int = store.getInt("ui.anim.chatTransitionSpeedPct", 100).coerceIn(40, 250)
+    fun setChatTransitionSpeedPct(pct: Int) = store.putInt("ui.anim.chatTransitionSpeedPct", pct.coerceIn(40, 250))
+    fun scaleChatTransitionDuration(baseMs: Long): Long =
+        ((baseMs * 100f) / getChatTransitionSpeedPct().coerceIn(40, 250)).toLong().coerceIn(50L, 2400L)
+
+    fun getActiveThemePackId(): String = store.getString("theme_pack.activeId", "")
+    fun setActiveThemePackId(id: String) = store.putString("theme_pack.activeId", id.trim())
+    fun getActiveThemePackPath(): String = store.getString("theme_pack.activePath", "")
+    fun setActiveThemePackPath(path: String) = store.putString("theme_pack.activePath", path.trim())
+
+    fun getOpeningAnimPreset(): String {
+        val raw = store.getString("ui.openingAnimPreset", OPENING_ANIM_CONSTELLATION)
+        return when (raw) {
+            OPENING_ANIM_CONSTELLATION, OPENING_ANIM_DOT_FUSION,
+            OPENING_ANIM_AURORA_PRISM, OPENING_ANIM_SPARK_BLOOM, OPENING_ANIM_OFF -> raw
+            else -> OPENING_ANIM_CONSTELLATION
+        }
+    }
+    fun setOpeningAnimPreset(preset: String) = store.putString("ui.openingAnimPreset", preset)
+
+    fun isOpeningAnimEnabled(): Boolean = getOpeningAnimPreset() != OPENING_ANIM_OFF
+    fun setOpeningAnimEnabled(enabled: Boolean) {
+        setOpeningAnimPreset(if (enabled) OPENING_ANIM_CONSTELLATION else OPENING_ANIM_OFF)
+    }
+
+    fun isOpeningAnimSoundEnabled(): Boolean = store.getBoolean("ui.openingAnim.sound", true)
+    fun setOpeningAnimSoundEnabled(enabled: Boolean) = store.putBoolean("ui.openingAnim.sound", enabled)
+
+    fun isOpeningAnimHapticsEnabled(): Boolean = store.getBoolean("ui.openingAnim.haptics", true)
+    fun setOpeningAnimHapticsEnabled(enabled: Boolean) = store.putBoolean("ui.openingAnim.haptics", enabled)
+
+    fun getOpeningAnimShownVersion(): Int = store.getInt("onboarding.openingAnimShownVersion", 0)
+    fun isOpeningAnimShown(): Boolean = getOpeningAnimShownVersion() >= CURRENT_OPENING_ANIM_VERSION
+    fun setOpeningAnimShown(shown: Boolean) {
+        store.putInt(
+            "onboarding.openingAnimShownVersion",
+            if (shown) CURRENT_OPENING_ANIM_VERSION else 0
         )
     }
 
@@ -851,8 +950,12 @@ class DxConfig(private val store: ConfigStore) {
         store.putString("feature.bubble_theme.activePreset", name)
     }
 
-    fun isDisclaimerAccepted(): Boolean = true
-    fun setDisclaimerAccepted(accepted: Boolean) {}
+    fun isDisclaimerAccepted(): Boolean =
+        store.getBoolean("legal.disclaimerAccepted.v1", false)
+
+    fun setDisclaimerAccepted(accepted: Boolean) {
+        store.putBoolean("legal.disclaimerAccepted.v1", accepted)
+    }
 
     fun getOnboardingCompletedVersion(): Int =
         store.getInt("onboarding.completedVersion", 0)
@@ -865,6 +968,29 @@ class DxConfig(private val store: ConfigStore) {
             "onboarding.completedVersion",
             if (completed) CURRENT_ONBOARDING_VERSION else 0
         )
+    }
+
+    fun getLastMigratedVersionCode(): Int =
+        store.getInt("meta.lastMigratedVersionCode", 0)
+
+    fun runUpgradeMigrationsIfNeeded(): Boolean {
+        val lastMigrated = getLastMigratedVersionCode()
+        if (lastMigrated >= CURRENT_RELEASE_MIGRATION_CODE) return false
+        val isReturningConfiguredUser =
+            getOnboardingCompletedVersion() >= CURRENT_ONBOARDING_VERSION ||
+                (isDisclaimerAccepted() && ALL_FEATURE_KEYS.any { isFeatureEnabled(it) })
+
+        store.putInt("onboarding.openingAnimShownVersion", 0)
+        if (getOpeningAnimPreset() == OPENING_ANIM_OFF) {
+            setOpeningAnimPreset(OPENING_ANIM_CONSTELLATION)
+        }
+        setOpeningAnimSoundEnabled(true)
+        setOpeningAnimHapticsEnabled(true)
+        if (isReturningConfiguredUser) {
+            setOnboardingCompleted(true)
+        }
+        store.putInt("meta.lastMigratedVersionCode", CURRENT_RELEASE_MIGRATION_CODE)
+        return true
     }
 
     fun getRingtoneWhiteList(): List<String> {
@@ -916,34 +1042,55 @@ class DxConfig(private val store: ConfigStore) {
 
     fun getMinusOneCardOrder(): List<String> {
         val raw = store.getString("minus_one_card_order", "")
+        val allowed = UNIFIED_ALL_CARD_IDS.toSet()
         if (raw.isBlank()) return MINUS_ONE_DEFAULT_ORDER
-        val allowed = MINUS_ONE_DEFAULT_ORDER.toSet()
-        val parsed = raw.split(",").map { it.trim() }.filter { it in allowed }.distinct().toMutableList()
-        for (id in MINUS_ONE_DEFAULT_ORDER) {
-            if (id !in parsed) parsed.add(id)
-        }
-        return parsed
+        return raw.split(",").map { it.trim() }.filter { it in allowed }.distinct()
+            .ifEmpty { MINUS_ONE_DEFAULT_ORDER }
     }
 
     fun setMinusOneCardOrder(order: List<String>) {
-        val allowed = MINUS_ONE_DEFAULT_ORDER.toSet()
-        val clean = order.filter { it in allowed }.distinct().toMutableList()
-        for (id in MINUS_ONE_DEFAULT_ORDER) {
-            if (id !in clean) clean.add(id)
-        }
+        val allowed = UNIFIED_ALL_CARD_IDS.toSet()
+        val clean = order.filter { it in allowed }.distinct()
         store.putString("minus_one_card_order", clean.joinToString(","))
     }
 
     fun getMinusOneHiddenCards(): Set<String> {
         val raw = store.getString("minus_one_hidden_cards", "")
         if (raw.isBlank()) return emptySet()
-        val allowed = MINUS_ONE_DEFAULT_ORDER.toSet()
+        val allowed = UNIFIED_ALL_CARD_IDS.toSet()
         return raw.split(",").map { it.trim() }.filter { it in allowed }.toSet()
     }
 
     fun setMinusOneHiddenCards(hidden: Set<String>) {
-        val allowed = MINUS_ONE_DEFAULT_ORDER.toSet()
+        val allowed = UNIFIED_ALL_CARD_IDS.toSet()
         store.putString("minus_one_hidden_cards", hidden.filter { it in allowed }.sorted().joinToString(","))
+    }
+
+    fun getMinusOneVisibleCards(): List<String> {
+        val hidden = getMinusOneHiddenCards()
+        return getMinusOneCardOrder().filter { it !in hidden }
+    }
+
+    fun addCardToMinusOne(cardId: String) {
+        if (cardId !in UNIFIED_ALL_CARD_IDS) return
+        val order = getMinusOneCardOrder().toMutableList()
+        if (cardId !in order) order.add(cardId)
+        setMinusOneCardOrder(order)
+        val hidden = getMinusOneHiddenCards().toMutableSet()
+        hidden.remove(cardId)
+        setMinusOneHiddenCards(hidden)
+    }
+
+    fun removeCardFromMinusOne(cardId: String) {
+        val order = getMinusOneCardOrder().toMutableList()
+        if (cardId in MINUS_ONE_DEFAULT_ORDER) {
+            val hidden = getMinusOneHiddenCards().toMutableSet()
+            hidden.add(cardId)
+            setMinusOneHiddenCards(hidden)
+        } else {
+            order.remove(cardId)
+            setMinusOneCardOrder(order)
+        }
     }
 
     fun resetMinusOneLayout() {
@@ -1145,22 +1292,79 @@ class DxConfig(private val store: ConfigStore) {
 
     fun getMeHubCardOrder(): List<String> {
         val raw = store.getString("me_hub_card_order", "")
+        val allowed = UNIFIED_ALL_CARD_IDS.toSet()
         if (raw.isBlank()) return ME_HUB_DEFAULT_ORDER
-        val allowed = ME_HUB_DEFAULT_ORDER.toSet()
-        val parsed = raw.split(",").map { it.trim() }.filter { it in allowed }.distinct().toMutableList()
-        for (id in ME_HUB_DEFAULT_ORDER) {
-            if (id !in parsed) parsed.add(id)
-        }
-        return parsed
+        return raw.split(",").map { it.trim() }.filter { it in allowed }.distinct()
+            .ifEmpty { ME_HUB_DEFAULT_ORDER }
     }
 
     fun setMeHubCardOrder(order: List<String>) {
-        val allowed = ME_HUB_DEFAULT_ORDER.toSet()
-        val clean = order.filter { it in allowed }.distinct().toMutableList()
-        for (id in ME_HUB_DEFAULT_ORDER) {
-            if (id !in clean) clean.add(id)
-        }
+        val allowed = UNIFIED_ALL_CARD_IDS.toSet()
+        val clean = order.filter { it in allowed }.distinct()
         store.putString("me_hub_card_order", clean.joinToString(","))
+    }
+
+    fun getMeHubHiddenCards(): Set<String> {
+        val raw = store.getString("me_hub_hidden_cards", "")
+        if (raw.isBlank()) return emptySet()
+        val allowed = UNIFIED_ALL_CARD_IDS.toSet()
+        return raw.split(",").map { it.trim() }.filter { it in allowed }.toSet()
+    }
+
+    fun setMeHubHiddenCards(hidden: Set<String>) {
+        val allowed = UNIFIED_ALL_CARD_IDS.toSet()
+        store.putString("me_hub_hidden_cards", hidden.filter { it in allowed }.sorted().joinToString(","))
+    }
+
+    fun isMeHubCardActive(cardId: String): Boolean {
+        if (cardId !in getMeHubCardOrder()) return false
+        if (cardId in getMeHubHiddenCards()) return false
+        return when (cardId) {
+            ME_HUB_CARD_SCHEDULE -> isMeHubScheduleEnabled()
+            ME_HUB_CARD_PICKUP -> isMeHubPickupEnabled()
+            ME_HUB_CARD_ANNIVERSARY -> isMeHubAnniversaryEnabled()
+            ME_HUB_CARD_NOTES -> isMeHubNotesEnabled()
+            else -> true
+        }
+    }
+
+    fun addCardToMeHub(cardId: String) {
+        if (cardId !in UNIFIED_ALL_CARD_IDS) return
+        val order = getMeHubCardOrder().toMutableList()
+        if (cardId !in order) order.add(cardId)
+        setMeHubCardOrder(order)
+        val hidden = getMeHubHiddenCards().toMutableSet()
+        hidden.remove(cardId)
+        setMeHubHiddenCards(hidden)
+        when (cardId) {
+            ME_HUB_CARD_SCHEDULE -> setMeHubScheduleEnabled(true)
+            ME_HUB_CARD_PICKUP -> setMeHubPickupEnabled(true)
+            ME_HUB_CARD_ANNIVERSARY -> setMeHubAnniversaryEnabled(true)
+            ME_HUB_CARD_NOTES -> setMeHubNotesEnabled(true)
+        }
+    }
+
+    fun removeCardFromMeHub(cardId: String) {
+        when (cardId) {
+            ME_HUB_CARD_SCHEDULE -> setMeHubScheduleEnabled(false)
+            ME_HUB_CARD_PICKUP -> setMeHubPickupEnabled(false)
+            ME_HUB_CARD_ANNIVERSARY -> setMeHubAnniversaryEnabled(false)
+            ME_HUB_CARD_NOTES -> setMeHubNotesEnabled(false)
+            else -> {
+                val order = getMeHubCardOrder().toMutableList()
+                order.remove(cardId)
+                setMeHubCardOrder(order)
+            }
+        }
+    }
+
+    fun resetMeHubLayout() {
+        store.putString("me_hub_card_order", ME_HUB_DEFAULT_ORDER.joinToString(","))
+        store.putString("me_hub_hidden_cards", "")
+        setMeHubScheduleEnabled(true)
+        setMeHubPickupEnabled(true)
+        setMeHubAnniversaryEnabled(true)
+        setMeHubNotesEnabled(true)
     }
 
     fun toJson(): JSONObject {

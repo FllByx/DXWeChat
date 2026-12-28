@@ -253,6 +253,9 @@ class DxRuntimeBootstrap : DxCoreEntrypoint {
         try {
 
             val config = DxConfig.fromContext(appContext)
+            if (config.runUpgradeMigrationsIfNeeded()) {
+                DxLog.i(TAG, "Applied v1.0.3 upgrade migration")
+            }
             DxLog.configure(level = config.getLogLevel(), keepLogs = config.getKeepLogs())
 
             val baseDir = FeatureState.resolveBaseDir(appContext)

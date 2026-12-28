@@ -33,7 +33,6 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowInsetsController
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.PathInterpolator
 import android.widget.LinearLayout
@@ -41,7 +40,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.example.dx.infra.DxConstants
-
 import com.example.dx.service.DxHubBridgeStorage
 import com.example.dx.service.DxPickupNotificationService
 import com.example.dx.service.DxPickupSmsHelper
@@ -132,6 +130,11 @@ class DxStatusActivity : Activity() {
     private var cachedHost: HostInfo = HostInfo(false, null, "未安装", 0L)
     private var cachedSnap: MountSnapshot? = null
     private var liveReceiverRegistered: Boolean = false
+    private var stageScrollView: ScrollView? = null
+    private var renderedTab: Tab? = null
+    private val tabScrollPositions = mutableMapOf<Tab, Int>()
+    private var scrollRestorePending = false
+    private var renderGeneration = 0L
 
     private val liveStatusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -295,7 +298,13 @@ class DxStatusActivity : Activity() {
         }
     }
 
-    private fun initNativeIfAvailable() {}
+    private fun initNativeIfAvailable() {
+        try {
+            val apkPath = applicationInfo?.sourceDir
+            val libDir = applicationInfo?.nativeLibraryDir
+        } catch (_: Throwable) {
+        }
+    }
 
     private fun palette(dark: Boolean): DuoColors = if (dark) {
         DuoColors(
@@ -359,33 +368,6 @@ class DxStatusActivity : Activity() {
             if (strokeDp > 0 && strokeColor != Color.TRANSPARENT) {
                 setStroke(dp(strokeDp), strokeColor)
             }
-        }
-    }
-
-    private fun statusBarHeight(): Int {
-        val id = resources.getIdentifier("status_bar_height", "dimen", "android")
-        return if (id > 0) resources.getDimensionPixelSize(id) else dp(28)
-    }
-
-    private fun applySystemBars(c: DuoColors) {
-        try {
-            window.statusBarColor = c.bgCanvas
-            window.navigationBarColor = c.bgCanvas
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val flags = if (c.isDark) 0 else (
-                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                    )
-                window.insetsController?.setSystemBarsAppearance(
-                    flags,
-                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                window.decorView.systemUiVisibility = if (c.isDark) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-            }
-        } catch (_: Throwable) {
         }
     }
 
@@ -473,8 +455,13 @@ class DxStatusActivity : Activity() {
     }
 
     private fun renderUi() {
+        if (!scrollRestorePending) {
+            renderedTab?.let { tab ->
+                stageScrollView?.let { tabScrollPositions[tab] = it.scrollY }
+            }
+        }
+        val generation = ++renderGeneration
         colors = palette(darkMode)
-        applySystemBars(colors)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -489,7 +476,7 @@ class DxStatusActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(colors.bgCanvas)
-            setPadding(dp(10), statusBarHeight() + dp(6), dp(10), dp(7))
+            setPadding(dp(10), dp(6), dp(10), dp(7))
         }
 
         topBar.addView(makeHamburgerButton {
@@ -594,7 +581,7 @@ class DxStatusActivity : Activity() {
         val curTabIdx = activeTab.ordinal
         val dirSign = if (curTabIdx >= prevTabIndex) 1 else -1
         prevTabIndex = curTabIdx
-        animateStageContent(stageContent, dirSign)
+        if (renderedTab != activeTab) animateStageContent(stageContent, dirSign)
 
         if (!railCollapsed) {
             if (railRight) {
@@ -612,6 +599,17 @@ class DxStatusActivity : Activity() {
 
         root.addView(splitBody)
         setContentView(root)
+        DxWindowInsets.apply(this, root, colors.isDark, colors.bgCanvas)
+        stageScrollView = stageScroll
+        renderedTab = activeTab
+        val savedScrollY = tabScrollPositions[activeTab] ?: 0
+        scrollRestorePending = true
+        stageScroll.post {
+            if (generation == renderGeneration && stageScrollView === stageScroll) {
+                stageScroll.scrollTo(0, savedScrollY)
+                scrollRestorePending = false
+            }
+        }
     }
 
     private fun buildRail(): LinearLayout {
@@ -664,7 +662,7 @@ class DxStatusActivity : Activity() {
         })
 
         rail.addView(TextView(this).apply {
-            text = "DX ${DxConstants.MODULE_VERSION}"
+            text = "DX ${DxConstants.MODULE_VERSION}\n阿詀"
             textSize = 10f
             gravity = Gravity.CENTER
             setTextColor(colors.textTertiary)
@@ -1116,7 +1114,7 @@ class DxStatusActivity : Activity() {
         }
         container.addView(card)
 
-        container.addView(makeSectionHead("新手引导与反馈", "开源社区"))
+        container.addView(makeSectionHead("新手引导与反馈", "GitHub Issues"))
         val fbCard = makeCard()
         fbCard.addView(TextView(this).apply {
             text = "遇到崩溃、适配异常或界面问题时，可点击「发送日志」拉起安卓原生分享卡，直接发送至 QQ、微信或邮件；亦可随时重新打开首页新手引导卡片。"
@@ -1138,10 +1136,10 @@ class DxStatusActivity : Activity() {
         })
         fbCard.addView(guideReplayRow)
         val fbRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        fbRow.addView(makeActionBtn("复制 社区号", colors.bgSurface, colors.textPrimary, weight = 1f) {
+        fbRow.addView(makeActionBtn("复制仓库地址", colors.bgSurface, colors.textPrimary, weight = 1f) {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            cm?.setPrimaryClip(ClipData.newPlainText("DX 社区", ""))
-            Toast.makeText(this, "已复制 社区号：", Toast.LENGTH_SHORT).show()
+            cm?.setPrimaryClip(ClipData.newPlainText("DXWeChat", "https://github.com/FllByx/DXWeChat"))
+            Toast.makeText(this, "已复制 GitHub 仓库地址", Toast.LENGTH_SHORT).show()
         })
         fbRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
         fbRow.addView(makeActionBtn("发送运行日志", colors.accent, colors.onAccent, weight = 1.25f) {
@@ -1224,7 +1222,7 @@ class DxStatusActivity : Activity() {
         card.addView(btnRow)
         container.addView(card)
 
-        container.addView(makeSectionHead("新手引导与反馈", "开源社区"))
+        container.addView(makeSectionHead("新手引导与反馈", "GitHub Issues"))
         val fbCard = makeCard()
         fbCard.addView(TextView(this).apply {
             text = "遇到崩溃、适配异常或界面问题时，可点击「发送日志」拉起安卓原生分享卡，直接发送至 QQ、微信或邮件；亦可随时重新打开首页新手引导卡片。"
@@ -1246,10 +1244,10 @@ class DxStatusActivity : Activity() {
         })
         fbCard.addView(guideReplayRow)
         val fbRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        fbRow.addView(makeActionBtn("复制 社区号", colors.bgSurface, colors.textPrimary, weight = 1f) {
+        fbRow.addView(makeActionBtn("复制仓库地址", colors.bgSurface, colors.textPrimary, weight = 1f) {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            cm?.setPrimaryClip(ClipData.newPlainText("DX 社区", ""))
-            Toast.makeText(this, "已复制 社区号：", Toast.LENGTH_SHORT).show()
+            cm?.setPrimaryClip(ClipData.newPlainText("DXWeChat", "https://github.com/FllByx/DXWeChat"))
+            Toast.makeText(this, "已复制 GitHub 仓库地址", Toast.LENGTH_SHORT).show()
         })
         fbRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
         fbRow.addView(makeActionBtn("发送运行日志", colors.accent, colors.onAccent, weight = 1.25f) {
@@ -1460,7 +1458,7 @@ class DxStatusActivity : Activity() {
         val rows = listOf(
             "名称" to "DX",
             "版本" to DxConstants.MODULE_VERSION,
-            "版本" to "开源学习版",
+            "作者" to "阿詀",
             "兼容微信" to "8.0.79 / 8.0.80 / 8.0.81+",
             "当前微信" to hostLabel,
             "系统环境" to "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
@@ -1476,7 +1474,7 @@ class DxStatusActivity : Activity() {
         }
         container.addView(card)
 
-        container.addView(makeSectionHead("新手引导与反馈", "开源社区"))
+        container.addView(makeSectionHead("新手引导与反馈", "GitHub Issues"))
         val fbCard = makeCard()
         fbCard.addView(TextView(this).apply {
             text = "遇到崩溃、适配异常或界面问题时，可点击「发送日志」拉起安卓原生分享卡，直接发送至 QQ、微信或邮件；亦可随时重新打开首页新手引导卡片。"
@@ -1498,10 +1496,10 @@ class DxStatusActivity : Activity() {
         })
         fbCard.addView(guideReplayRow)
         val fbRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        fbRow.addView(makeActionBtn("复制 社区号", colors.bgSurface, colors.textPrimary, weight = 1f) {
+        fbRow.addView(makeActionBtn("复制仓库地址", colors.bgSurface, colors.textPrimary, weight = 1f) {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            cm?.setPrimaryClip(ClipData.newPlainText("DX 社区", ""))
-            Toast.makeText(this, "已复制 社区号：", Toast.LENGTH_SHORT).show()
+            cm?.setPrimaryClip(ClipData.newPlainText("DXWeChat", "https://github.com/FllByx/DXWeChat"))
+            Toast.makeText(this, "已复制 GitHub 仓库地址", Toast.LENGTH_SHORT).show()
         })
         fbRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
         fbRow.addView(makeActionBtn("发送运行日志", colors.accent, colors.onAccent, weight = 1.25f) {
@@ -1620,7 +1618,7 @@ class DxStatusActivity : Activity() {
         val now = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(Date())
         sb.appendLine("===== DX ${DxConstants.MODULE_VERSION} Exported Log =====")
         sb.appendLine("ExportedAt: $now")
-        sb.appendLine("Edition: OpenSource")
+        sb.appendLine("Author: 阿詀")
         sb.appendLine("AppPackage: $packageName")
         sb.appendLine()
         sb.appendLine(buildDisplayLogs(onlyWarnErr = false))
@@ -1790,11 +1788,7 @@ class DxStatusActivity : Activity() {
     }
 
     private fun showSelfCheckDialog() {
-        AlertDialog.Builder(this)
-            .setTitle("DX 状态")
-            .setMessage("开源无校验版本运行正常")
-            .setPositiveButton("确定", null)
-            .show()
+        Toast.makeText(this, "DX ${DxConstants.MODULE_VERSION} 开源版运行正常", Toast.LENGTH_SHORT).show()
     }
 
     private fun saveUiPrefs() {

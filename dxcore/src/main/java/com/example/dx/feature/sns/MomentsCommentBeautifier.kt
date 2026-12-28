@@ -21,6 +21,7 @@ import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.View
 import android.view.ViewGroup
+import android.widget.EditText
 import android.widget.TextView
 import com.example.dx.infra.DxConfig
 import com.example.dx.infra.DxHooker
@@ -1116,6 +1117,23 @@ internal object MomentsCommentBeautifier {
         contentTv.setText(ssb, TextView.BufferType.SPANNABLE)
     }
 
+    internal fun isProtectedCommentFooterView(v: View): Boolean {
+        if (v is EditText) return true
+        val cn = v.javaClass.name
+        if (cn.contains("SnsCommentFooter", ignoreCase = true) ||
+            cn.contains("CommentFooter", ignoreCase = true) ||
+            cn.contains("ChatFooter", ignoreCase = true) ||
+            cn.contains("SmileyPanel", ignoreCase = true)
+        ) {
+            return true
+        }
+        if (v is TextView) {
+            val hint = v.hint?.toString().orEmpty()
+            if (hint.contains("发表评论") || hint.contains("评论")) return true
+        }
+        return false
+    }
+
     private fun clearWrapperBackgroundsPreserveComments(
         node: View,
         commentList: ViewGroup?,
@@ -1126,6 +1144,7 @@ internal object MomentsCommentBeautifier {
     ) {
         if (depth > 6) return
         if (node.tag == "dx_moments_footer_bar") return
+        if (isProtectedCommentFooterView(node)) return
         if (node === commentList || node === dividerView) return
         if (isCommentRowView(node) || node.background is CommentThreadRowDrawable) return
         if (node is TextView) {
@@ -1142,13 +1161,15 @@ internal object MomentsCommentBeautifier {
     }
 
     private fun clearInnerCommentChildBg(row: View) {
-        if (row !is ViewGroup) return
+        if (row !is ViewGroup || isProtectedCommentFooterView(row)) return
         for (i in 0 until row.childCount) {
             val c = row.getChildAt(i) ?: continue
+            if (isProtectedCommentFooterView(c)) continue
             if (c.background != null) c.background = null
             if (c is ViewGroup) {
                 for (j in 0 until c.childCount) {
                     val gc = c.getChildAt(j) ?: continue
+                    if (isProtectedCommentFooterView(gc)) continue
                     if (gc is TextView && gc.background != null) gc.background = null
                 }
             }

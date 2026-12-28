@@ -13,7 +13,7 @@
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
       </button>
       <span class="brand-name">DX</span>
-      <span id="verPill" class="ver-pill">v1.0.1</span>
+      <span id="verPill" class="ver-pill">v1.0.3</span>
       <span id="statusBadge" class="status-badge">读取中</span>
     </div>
     <div class="topbar-actions">
@@ -40,16 +40,18 @@
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 10v6M12 7h.01"/></svg>
         <span>关于</span>
       </button>
-      <div class="rail-footer">DX 1.0.1<br/>Developer</div>
+      <div id="railFooter" class="rail-footer">DX 1.0.3<br/>阿詀</div>
     </nav>
 
     <main class="duo-stage">
-
+      <!-- 1. 概览 -->
       <section id="tab-overview" class="page-section active">
         <div class="sec-head">
           <h2>运行概览</h2>
           <span id="lastSyncText" class="sec-sub">实时状态</span>
         </div>
+
+        <div id="diagBannerHost" class="diag-banner-host"></div>
 
         <div id="pendingBanner" class="notice-banner hidden">
           模块存在待生效变更，请手动重启手机一次后生效。
@@ -149,6 +151,7 @@
         </div>
       </section>
 
+      <!-- 2. 开关 -->
       <section id="tab-switches" class="page-section">
         <div class="sec-head">
           <h2>模块开关</h2>
@@ -271,6 +274,7 @@
         </div>
       </section>
 
+      <!-- 3. 日志 -->
       <section id="tab-logs" class="page-section">
         <div class="sec-head">
           <h2>日志维护</h2>
@@ -295,6 +299,7 @@
         </div>
       </section>
 
+      <!-- 4. 关于 -->
       <section id="tab-about" class="page-section">
         <div class="sec-head">
           <h2>关于 DX</h2>
@@ -309,8 +314,9 @@
               <div class="about-sub">通过简单的卡片，线条布局框架，来实现界面的美化与提高可读性</div>
             </div>
           </div>
-          <div class="kv-row"><span class="kv-k">版本</span><span id="aboutVer" class="kv-v">1.0.1</span></div>
-          <div class="kv-row"><span class="kv-k">作者</span><span class="kv-v">Developer</span></div>
+          <div class="kv-row"><span class="kv-k">版本</span><span id="aboutVer" class="kv-v">1.0.3</span></div>
+          <div class="kv-row"><span class="kv-k">作者</span><span class="kv-v">阿詀</span></div>
+          <div class="kv-row"><span class="kv-k">Zygisk 引擎</span><span id="aboutZygisk" class="kv-v">--</span></div>
           <div class="kv-row"><span class="kv-k">兼容微信</span><span class="kv-v">8.0.79 / 8.0.80 / 8.0.81+</span></div>
           <div class="kv-row"><span class="kv-k">当前微信</span><span id="aboutWechat" class="kv-v">--</span></div>
           <div class="kv-row"><span class="kv-k">Android 系统</span><span id="aboutAndroid" class="kv-v">--</span></div>

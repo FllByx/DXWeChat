@@ -1,7 +1,6 @@
 package com.example.dx.anchor
 
 import com.example.dx.infra.DxLog
-
 import org.luckypray.dexkit.DexKitBridge
 import org.luckypray.dexkit.query.FindMethod
 import org.luckypray.dexkit.query.matchers.ClassMatcher
@@ -82,9 +81,10 @@ class DexKitShapeSearcher(
     private fun openBridgeWithRetry(): DexKitBridge? {
         return try {
             createBridgeOnce()
-        } catch (ule: UnsatisfiedLinkError) {
+        } catch (err: Throwable) {
+            if (err !is UnsatisfiedLinkError && err !is SecurityException) throw err
 
-            DxLog.w(TAG, "DexKitBridge UnsatisfiedLinkError (${ule.message}), retrying via extracted .so")
+            DxLog.w(TAG, "DexKitBridge ${err.javaClass.simpleName} (${err.message}), retrying via read-only extracted .so")
             nativeLoaded = false
             ensureNativeLibLoaded(forceExtractFallback = true)
             createBridgeOnce()
@@ -123,7 +123,10 @@ class DexKitShapeSearcher(
             }
         } catch (first: Throwable) {
             if (first is UnsatisfiedLinkError) throw first
-            DxLog.w(TAG, "DexKitBridge.create(apk) failed (${first.message}), trying ClassLoader bridge")
+            DxLog.w(
+                TAG,
+                "DexKitBridge.create(apk) failed (${first.javaClass.simpleName}: ${first.message}), trying in-memory ClassLoader bridge"
+            )
             if (cl != null) DexKitBridge.create(cl, true) else throw first
         }
     }
@@ -141,6 +144,20 @@ class DexKitShapeSearcher(
 
     private fun loadDexKitLibIntoLoader() {
         System.loadLibrary("dexkit")
+    }
+
+    private fun enforceReadOnly(file: File) {
+        try {
+            file.setReadable(true, false)
+            file.setWritable(false, false)
+            file.setReadOnly()
+        } catch (_: Throwable) {
+        }
+        try {
+
+            android.system.Os.chmod(file.absolutePath, 292)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun ensureNativeLibLoaded(forceExtractFallback: Boolean = false) {
@@ -161,7 +178,7 @@ class DexKitShapeSearcher(
         }
 
         val dir = moduleNativeLibDir
-        if (!dir.isNullOrBlank()) {
+        if (!forceExtractFallback && !dir.isNullOrBlank()) {
             val candidate = File(dir, "libdexkit.so")
             if (candidate.exists()) {
                 try {
@@ -179,9 +196,10 @@ class DexKitShapeSearcher(
             try {
                 val extracted = extractNativeLib(apkPath, extractCacheDir)
                 if (extracted != null && extracted.isFile) {
+                    enforceReadOnly(extracted)
                     loadIntoDexKitLoader(extracted.absolutePath)
                     nativeLoaded = true
-                    DxLog.i(TAG, "Loaded libdexkit.so via codeCache extract: ${extracted.absolutePath}")
+                    DxLog.i(TAG, "Loaded libdexkit.so via read-only codeCache extract: ${extracted.absolutePath}")
                     return
                 }
             } catch (t: Throwable) {
@@ -198,15 +216,19 @@ class DexKitShapeSearcher(
                     if (!target.isFile || target.length() != bytes.size.toLong()) {
                         extractCacheDir.mkdirs()
                         val tmp = File(extractCacheDir, "${target.name}.tmp")
+                        if (tmp.exists()) tmp.delete()
                         tmp.writeBytes(bytes)
-                        tmp.setReadable(true, false)
-                        tmp.setExecutable(true, false)
+                        enforceReadOnly(tmp)
                         if (target.exists()) target.delete()
-                        tmp.renameTo(target)
+                        if (!tmp.renameTo(target)) {
+                            tmp.delete()
+                            throw IllegalStateException("renameTo failed for ${target.name}")
+                        }
                     }
+                    enforceReadOnly(target)
                     loadIntoDexKitLoader(target.absolutePath)
                     nativeLoaded = true
-                    DxLog.i(TAG, "Loaded libdexkit.so via Zygisk in-memory extract: ${target.absolutePath}")
+                    DxLog.i(TAG, "Loaded libdexkit.so via read-only Zygisk in-memory extract: ${target.absolutePath}")
                     return
                 }
             } catch (t: Throwable) {
@@ -229,20 +251,25 @@ class DexKitShapeSearcher(
         if (!apkFile.isFile) return null
         val target = File(cacheDir, "dx_libdexkit_${apkFile.length()}.so")
         if (target.isFile && target.length() > 100_000L) {
+            enforceReadOnly(target)
             return target
         }
         cacheDir.mkdirs()
         ZipFile(apkFile).use { zip ->
             val entry = zip.getEntry("lib/arm64-v8a/libdexkit.so") ?: return null
             val tmp = File(cacheDir, "${target.name}.tmp")
+            if (tmp.exists()) tmp.delete()
             zip.getInputStream(entry).use { input ->
                 tmp.outputStream().use { output -> input.copyTo(output) }
             }
-            tmp.setReadable(true, false)
-            tmp.setExecutable(true, false)
+            enforceReadOnly(tmp)
             if (target.exists()) target.delete()
-            tmp.renameTo(target)
+            if (!tmp.renameTo(target)) {
+                tmp.delete()
+                return null
+            }
         }
+        enforceReadOnly(target)
         return target
     }
 

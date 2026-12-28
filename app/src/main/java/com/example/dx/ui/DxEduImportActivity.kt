@@ -40,7 +40,7 @@ import java.net.URL
 class DxEduImportActivity : Activity() {
 
     companion object {
-        const val ACTION_EDU_IMPORT = "com.example.dx.opensource.ACTION_EDU_IMPORT"
+        const val ACTION_EDU_IMPORT = "io.github.fllbyx.dxwechat.ACTION_EDU_IMPORT"
         private const val PREFS_NAME = "dx_edu_prefs"
         private const val KEY_REPO_MODE = "edu_repo_mode"
         private const val KEY_CUSTOM_BASE = "edu_custom_base"
@@ -106,11 +106,10 @@ class DxEduImportActivity : Activity() {
         rootBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xFFF4F5F7.toInt())
-            val sbId = resources.getIdentifier("status_bar_height", "dimen", "android")
-            val sbH = if (sbId > 0) resources.getDimensionPixelSize(sbId) else dpPx(30)
-            setPadding(dpPx(14), sbH + dpPx(10), dpPx(14), dpPx(14))
+            setPadding(dpPx(14), dpPx(10), dpPx(14), dpPx(14))
         }
         setContentView(rootBox)
+        DxWindowInsets.apply(this, rootBox, dark = false, background = 0xFFF4F5F7.toInt())
         buildSchoolBrowserUi()
         loadSchoolIndexAsync()
     }

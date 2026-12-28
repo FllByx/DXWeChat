@@ -522,10 +522,11 @@ internal object ChatroomInfoEngine {
     ): Boolean {
         val opPct = config.getMomentsCardOpacityPct()
         val strokeLvl = config.getDotLineStrokeLevel()
+        val avPct = config.getGlobalAvatarRadiusPct().coerceIn(0, 50)
         val primary = scheme?.primary ?: if (isDark) 0xFFF2F4F8.toInt() else 0xFF14161B.toInt()
         val onSurface = scheme?.onSurface ?: if (isDark) 0xFFF3F5F8.toInt() else 0xFF111318.toInt()
         val cardBase = scheme?.cardSurface ?: if (isDark) 0xFF181B22.toInt() else 0xFFFFFFFF.toInt()
-        val hash = (opPct * 31) xor (strokeLvl * 97) xor primary xor onSurface xor cardBase xor (if (isDark) 1 else 0)
+        val hash = (opPct * 31) xor (strokeLvl * 97) xor (avPct * 131) xor primary xor onSurface xor cardBase xor (if (isDark) 1 else 0)
         if (state.activeThemeHash == hash) return false
         state.activeThemeHash = hash
 
@@ -972,8 +973,12 @@ internal object ChatroomInfoEngine {
         }
 
         if (data.members.isNotEmpty()) {
+            val avPct = cfg.getGlobalAvatarRadiusPct().coerceIn(0, 50)
+            val hasMoreFooter = data.moreMembersPref != null
             val memberCard = makeCard(topMarginDp = 2f).apply {
-                setPadding(dpPx(10f), dpPx(14f), dpPx(10f), dpPx(10f))
+                clipChildren = false
+                clipToPadding = false
+                setPadding(dpPx(10f), dpPx(14f), dpPx(10f), dpPx(if (hasMoreFooter) 12f else 16f))
             }
             val cols = 5
             val rowsCount = (data.members.size + cols - 1) / cols
@@ -981,17 +986,20 @@ internal object ChatroomInfoEngine {
                 val rowLayout = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.TOP
+                    clipChildren = false
+                    clipToPadding = false
+                    setPadding(0, 0, 0, dpPx(2f))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply {
-                        if (r > 0) topMargin = dpPx(12f)
+                        if (r > 0) topMargin = dpPx(10f)
                     }
                 }
                 for (c in 0 until cols) {
                     val idx = r * cols + c
                     if (idx < data.members.size) {
-                        rowLayout.addView(buildMemberCell(activity, data.members[idx], p, dp))
+                        rowLayout.addView(buildMemberCell(activity, data.members[idx], p, dp, avPct))
                     } else {
                         rowLayout.addView(View(activity).apply {
                             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
@@ -1125,13 +1133,19 @@ internal object ChatroomInfoEngine {
         activity: Activity,
         tile: MemberTile,
         p: DotLinePalette,
-        dp: Float
+        dp: Float,
+        avPct: Int
     ): LinearLayout {
         fun dpPx(v: Float): Int = (v * dp).roundToInt()
+        val avatarSize = dpPx(48f)
+        val clampedPct = avPct.coerceIn(0, 50)
         val cell = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dpPx(2f), dpPx(2f), dpPx(2f), dpPx(2f))
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dpPx(2f), dpPx(3f), dpPx(2f), dpPx(6f))
+            minimumHeight = avatarSize + dpPx(30f)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener {
                 try {
@@ -1147,30 +1161,35 @@ internal object ChatroomInfoEngine {
             }
         }
 
-        val avatarSize = dpPx(48f)
+        fun makeAvatarShapeBg(strokeW: Int, strokeColor: Int): GradientDrawable = GradientDrawable().apply {
+            if (clampedPct >= 49) {
+                shape = GradientDrawable.OVAL
+            } else {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = avatarSize * (clampedPct / 100f)
+            }
+            setColor(p.pillSurface)
+            setStroke(strokeW, strokeColor)
+        }
+
         if (tile.kind == MemberTileKind.MEMBER) {
             val ring = FrameLayout(activity).apply {
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(p.pillSurface)
-                    setStroke(max(1, (dp * 0.75f).roundToInt()), p.borderColor)
-                }
-                layoutParams = LinearLayout.LayoutParams(avatarSize, avatarSize)
-            }
-            val avPct = com.example.dx.feature.globalBg.GlobalBgFeature.cachedGlobalAvatarRadiusPct.coerceIn(0, 50)
-            val iv = ImageView(activity).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = makeAvatarShapeBg(max(1, (dp * 0.75f).roundToInt()), p.borderColor)
                 outlineProvider = object : ViewOutlineProvider() {
                     override fun getOutline(view: View, outline: Outline) {
-                        if (avPct >= 49) {
-                            outline.setOval(0, 0, view.width, view.height)
-                        } else {
-                            val r = minOf(view.width, view.height) * (avPct / 100f)
-                            outline.setRoundRect(0, 0, view.width, view.height, r)
-                        }
+                        val w = view.width
+                        val h = view.height
+                        if (w <= 0 || h <= 0) return
+                        val s = min(w, h)
+                        val l = (w - s) / 2
+                        val t = (h - s) / 2
+                        outline.setRoundRect(l, t, l + s, t + s, s * (clampedPct / 100f))
                     }
                 }
                 clipToOutline = true
+                layoutParams = LinearLayout.LayoutParams(avatarSize, avatarSize)
+            }
+            val iv = MemberAvatarImageView(activity, clampedPct).apply {
                 if (tile.bitmap != null && !tile.bitmap.isRecycled) {
                     setImageBitmap(tile.bitmap)
                 }
@@ -1187,11 +1206,7 @@ internal object ChatroomInfoEngine {
         } else {
 
             val circleBtn = FrameLayout(activity).apply {
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(p.pillSurface)
-                    setStroke(p.strokePx, p.borderColor)
-                }
+                background = makeAvatarShapeBg(p.strokePx, p.borderColor)
                 layoutParams = LinearLayout.LayoutParams(avatarSize, avatarSize)
             }
             val glyph = if (tile.kind == MemberTileKind.INVITE) GlyphKind.PLUS else GlyphKind.MINUS
@@ -1203,16 +1218,20 @@ internal object ChatroomInfoEngine {
 
         cell.addView(TextView(activity).apply {
             text = tile.name
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTextColor(p.onSurfaceVar)
-            gravity = Gravity.CENTER
+            gravity = Gravity.CENTER_HORIZONTAL or Gravity.TOP
+            includeFontPadding = true
+            setSingleLine(true)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            minHeight = dpPx(20f)
+            setPadding(dpPx(1f), dpPx(1f), dpPx(1f), dpPx(4f))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dpPx(5f)
+                topMargin = dpPx(6f)
             }
         })
         return cell
@@ -2225,6 +2244,72 @@ internal object ChatroomInfoEngine {
         errorText = p.dangerColor,
         ripple = if (p.isDark) 0x26FFFFFF else 0x1A000000
     )
+
+    private class MemberAvatarImageView(
+        context: Context,
+        initialPct: Int
+    ) : ImageView(context) {
+        private val radiusPct: Int = initialPct.coerceIn(0, 50)
+        private val clipPath = Path()
+        private val clipRect = RectF()
+        private var pathW = 0
+        private var pathH = 0
+
+        init {
+            scaleType = ScaleType.CENTER_CROP
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    val w = view.width
+                    val h = view.height
+                    if (w <= 0 || h <= 0) return
+                    val s = min(w, h)
+                    val l = (w - s) / 2
+                    val t = (h - s) / 2
+                    outline.setRoundRect(l, t, l + s, t + s, s * (radiusPct / 100f))
+                }
+            }
+            clipToOutline = true
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            rebuildClipPath(w, h)
+            invalidateOutline()
+        }
+
+        private fun rebuildClipPath(w: Int, h: Int) {
+            if (w <= 0 || h <= 0 || (pathW == w && pathH == h)) return
+            pathW = w
+            pathH = h
+            val s = min(w, h).toFloat()
+            val l = (w - s) * 0.5f
+            val t = (h - s) * 0.5f
+            val r = s * (radiusPct / 100f)
+            clipPath.reset()
+            clipRect.set(l, t, l + s, t + s)
+            if (radiusPct >= 50) {
+                clipPath.addOval(clipRect, Path.Direction.CW)
+            } else if (radiusPct > 0) {
+                clipPath.addRoundRect(clipRect, r, r, Path.Direction.CW)
+            } else {
+                clipPath.addRect(clipRect, Path.Direction.CW)
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width
+            val h = height
+            if (w > 0 && h > 0 && radiusPct > 0) {
+                rebuildClipPath(w, h)
+                val save = canvas.save()
+                canvas.clipPath(clipPath)
+                super.onDraw(canvas)
+                canvas.restoreToCount(save)
+            } else {
+                super.onDraw(canvas)
+            }
+        }
+    }
 
     private enum class GlyphKind { BACK, SEARCH, PLUS, MINUS, CHEVRON, QR_GRID, COPY }
 

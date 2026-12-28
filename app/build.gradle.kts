@@ -10,8 +10,11 @@ android {
         applicationId = "com.example.dx.opensource"
         minSdk = 26
         targetSdk = 35
-        versionCode = 102
-        versionName = "1.0.2-opensource"
+        versionCode = 103
+        versionName = "1.0.3-opensource"
+    }
+    androidResources {
+        noCompress += listOf("lzma", "m4a")
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -23,4 +26,6 @@ android {
 dependencies {
     implementation(project(":dxapi"))
     implementation(project(":dxcore"))
+    compileOnly("io.github.libxposed:api:102.0.0")
+    compileOnly("de.robv.android.xposed:api:82")
 }

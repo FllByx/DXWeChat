@@ -76,12 +76,13 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
         val showNotes = config.isMeHubNotesEnabled()
         val cardRadDp = config.getMeHubCardRadiusDp()
         val order = config.getMeHubCardOrder()
+        val hiddenMeCards = config.getMeHubHiddenCards()
         val nowBucket = (System.currentTimeMillis() / 60000L).toInt()
 
         var sig = scheme.cardSurface xor (scheme.primary shl 1) xor (if (scheme.isDark) 0x55AA else 0)
         sig = sig * 31 + (if (showSchedule) 1 else 0) + (if (showPickup) 8 else 0) + (if (showAnniversary) 2 else 0) + (if (showNotes) 4 else 0)
-        sig = sig * 31 + cardRadDp + (if (editMode) 0x777 else 0)
-        sig = sig * 31 + order.hashCode()
+        sig = sig * 31 + cardRadDp + (if (editMode) 0x777 else 0) + config.getUiScalePct() * 17
+        sig = sig * 31 + order.hashCode() + hiddenMeCards.hashCode() * 13
         sig = sig * 31 + PersonalDataStore.dataVersion.toInt()
         sig = sig * 31 + nowBucket
         if (!force && sig == lastRenderSig && childCount > 0) return
@@ -186,20 +187,48 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
             setBackgroundColor(borderStroke)
         }
 
-        if (showSchedule || showPickup || showAnniversary || showNotes || editMode) {
+        val hasExtraUnifiedCards = order.any { it !in DxConfig.ME_HUB_DEFAULT_ORDER && it !in hiddenMeCards }
+        if (showSchedule || showPickup || showAnniversary || showNotes || hasExtraUnifiedCards || editMode) {
             val secBar = LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dpPx(4), 0, dpPx(2), dpPx(8))
             }
             secBar.addView(TextView(context).apply {
-                text = if (editMode) "编辑个人空间 · 排序或显隐卡片" else "个人空间 · DOT-LINE"
+                text = if (editMode) "编辑个人空间 · 自由增减与排序" else "个人空间 · DOT-LINE"
                 textSize = 11f
                 letterSpacing = 0.06f
                 setTypeface(Typeface.DEFAULT_BOLD)
                 setTextColor(if (editMode) accent else inkSecondary)
                 layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
+            if (editMode) {
+                secBar.addView(makePillBtn("+ 卡片", emphasized = true) {
+                    val allCards = DxConfig.UNIFIED_ALL_CARDS
+                    val labels = allCards.map { (id, name) ->
+                        val srcTag = if (id in DxConfig.MINUS_ONE_DEFAULT_ORDER) "负一屏" else "个人空间"
+                        "$name（$srcTag）"
+                    }.toTypedArray()
+                    val checked = BooleanArray(allCards.size) { i -> config.isMeHubCardActive(allCards[i].first) }
+                    try {
+                        android.app.AlertDialog.Builder(activity)
+                            .setTitle("自定义个人空间卡片（支持全部 9 张卡片自由混排）")
+                            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                                checked[which] = isChecked
+                            }
+                            .setPositiveButton("应用") { _, _ ->
+                                for (i in allCards.indices) {
+                                    val id = allCards[i].first
+                                    if (checked[i]) config.addCardToMeHub(id) else config.removeCardFromMeHub(id)
+                                }
+                                refresh(activity, config, scheme, force = true)
+                            }
+                            .setNegativeButton("取消", null)
+                            .show()
+                    } catch (_: Throwable) {
+                    }
+                })
+            }
             secBar.addView(makePillBtn(if (editMode) "完成" else "编辑", emphasized = editMode) {
                 editMode = !editMode
                 refresh(activity, config, scheme, force = true)
@@ -638,6 +667,52 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
                         }
                     }
                     addView(card)
+                }
+
+                DxConfig.M1_CARD_FLIP,
+                DxConfig.M1_CARD_WALLET,
+                DxConfig.M1_CARD_QUICK_RAIL,
+                DxConfig.M1_CARD_MOMENTS_DX,
+                DxConfig.M1_CARD_UTILITY_GRID -> {
+                    val isOn = cardId !in hiddenMeCards
+                    if (isOn || editMode) {
+                        val contentW = (resources.displayMetrics.widthPixels - paddingLeft - paddingRight)
+                            .coerceAtLeast(dpPx(260))
+                        val cardBody = DxUnifiedCardKit.buildMinusOneCardForMeHub(
+                            activity = activity,
+                            cardId = cardId,
+                            scheme = scheme,
+                            config = config,
+                            containerWidthPx = contentW
+                        )
+                        if (cardBody != null) {
+                            if (editMode) {
+                                val wrap = makeCardContainer(cardId, isOn)
+                                wrap.addView(
+                                    makeCardHeader(
+                                        title = DxConfig.cardDisplayName(cardId),
+                                        subtitle = "来自负一屏",
+                                        actions = makeEditControls(cardId, cardIdx, isOn) { nextOn ->
+                                            if (nextOn) config.addCardToMeHub(cardId) else config.removeCardFromMeHub(cardId)
+                                        }
+                                    )
+                                )
+                                wrap.addView(cardBody)
+                                addView(wrap)
+                            } else {
+                                cardBody.layoutParams = LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT
+                                ).apply { bottomMargin = dpPx(10) }
+                                cardBody.setOnLongClickListener {
+                                    editMode = true
+                                    refresh(activity, config, scheme, force = true)
+                                    true
+                                }
+                                addView(cardBody)
+                            }
+                        }
+                    }
                 }
             }
         }

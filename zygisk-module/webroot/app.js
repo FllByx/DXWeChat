@@ -81,20 +81,134 @@
     if (el) el.checked = (val === "1" || val === "true");
   }
 
+  function buildDiagBanner(level, pillLabel, codeLabel, bodyText, metaText) {
+    const card = document.createElement("div");
+    card.className = "diag-banner " + (level === "danger" ? "is-danger" : "is-warn");
+
+    const head = document.createElement("div");
+    head.className = "diag-head";
+
+    const pill = document.createElement("span");
+    pill.className = "diag-pill";
+    const dot = document.createElement("span");
+    dot.className = "diag-dot";
+    pill.appendChild(dot);
+    pill.appendChild(document.createTextNode(pillLabel));
+    head.appendChild(pill);
+
+    if (codeLabel) {
+      const code = document.createElement("span");
+      code.className = "diag-code";
+      code.textContent = codeLabel;
+      head.appendChild(code);
+    }
+
+    const body = document.createElement("div");
+    body.className = "diag-body";
+    body.textContent = bodyText;
+
+    card.appendChild(head);
+    card.appendChild(body);
+
+    if (metaText) {
+      const meta = document.createElement("div");
+      meta.className = "diag-meta";
+      meta.textContent = metaText;
+      card.appendChild(meta);
+    }
+    return card;
+  }
+
+  function renderDiagBanners(kv) {
+    const host = $("diagBannerHost");
+    if (!host) return;
+    while (host.firstChild) {
+      host.removeChild(host.firstChild);
+    }
+
+    const runtimeReady = kv.RUNTIME_READY === "1";
+    const zyLoaded = kv.ZYGISK_LOADED === "1";
+    const hotNeedsReboot = kv.HOT_INSTALL_NEEDS_REBOOT === "1";
+    const hotHelper = kv.HOT_INSTALL_HELPER === "1";
+    const zyImpl = kv.ZYGISK_IMPL || "unknown";
+    const diagReason = kv.DIAG_REASON || "";
+    const dualConflict = kv.DUAL_MODULE_CONFLICT === "1";
+
+    if (zyImpl === "none" || diagReason === "NO_ZYGISK_IMPL") {
+      host.appendChild(
+        buildDiagBanner(
+          "danger",
+          "Zygisk 未启用",
+          "NO_ZYGISK_IMPL",
+          "未检测到正在运行的 Zygisk 引擎（Zygisk Next / ReZygisk / Magisk Zygisk）— 请先安装或开启 Zygisk 后完整重启手机！",
+          "当前环境：未发现 zn-daemon / rezygiskd / zygiskd 守护进程。"
+        )
+      );
+    } else if ((!runtimeReady && !zyLoaded) || hotNeedsReboot) {
+      const metaParts = [];
+      metaParts.push("Zygisk 引擎: " + zyImpl);
+      metaParts.push("加载状态: " + (zyLoaded ? "旧版本已加载" : "未加载 (ZYGISK_LOADED=0)"));
+      if (hotHelper) metaParts.push("检测到热安装工具 (hot_install_helper)");
+      if (kv.INSTALLED_AFTER_BOOT === "1") metaParts.push("模块文件修改时间晚于本次开机");
+      if (kv.WECHAT_MAPS_LOADED === "0" && kv.WECHAT_PID) metaParts.push("微信进程内存映射中未发现 dx_zygisk");
+      host.appendChild(
+        buildDiagBanner(
+          "danger",
+          "Zygisk 未加载 · 需完整重启",
+          diagReason || "REBOOT_REQUIRED",
+          "检测到 Zygisk 守护进程尚未加载本模块（常见原因：使用了热安装工具或刷入后未重启，Zygisk 仅在开机/软重启阶段加载 .so）— 请完整重启手机一次！",
+          metaParts.join(" · ")
+        )
+      );
+    }
+
+    if (dualConflict) {
+      host.appendChild(
+        buildDiagBanner(
+          "warn",
+          "双模块共存提醒",
+          "DUAL_MODULE_CONFLICT",
+          "检测到设备同时启用了 LSPosed 与 DX APK（io.github.fllbyx.dxwechat）以及本 Zygisk 模块 — 双版本并存可能导致重复 Hook 或状态显示冲突，建议在 LSPosed 中取消勾选微信，或卸载其中一个版本！",
+          "若仅使用 Zygisk 独立版，无需安装 DX APK；若使用 LSPosed 版，可在管理器中关闭 dx_zygisk。"
+        )
+      );
+    }
+  }
+
   function applyStatus(kv) {
     const enabled = kv.INJECT_ENABLED !== "0";
     const primaryOn = kv.INJECT_PRIMARY !== "0";
     const dualOn = kv.INJECT_DUAL !== "0";
     const pending = kv.PENDING_UPDATE === "1";
     const ready = kv.RUNTIME_READY === "1";
-    const ver = kv.MODULE_VERSION || "1.0.1";
+    const zyLoaded = kv.ZYGISK_LOADED !== undefined ? kv.ZYGISK_LOADED === "1" : ready;
+    const hotNeedsReboot = kv.HOT_INSTALL_NEEDS_REBOOT === "1";
+    const zyImpl = kv.ZYGISK_IMPL || "unknown";
+    const diagReason = kv.DIAG_REASON || "";
+    const ver = kv.MODULE_VERSION || "1.0.3";
 
     $("verPill").textContent = "v" + ver.replace(/^v/i, "");
     $("aboutVer").textContent = ver.replace(/^v/i, "");
 
+    const railFooter = $("railFooter");
+    if (railFooter) {
+      while (railFooter.firstChild) railFooter.removeChild(railFooter.firstChild);
+      railFooter.appendChild(document.createTextNode("DX " + ver.replace(/^v/i, "")));
+      railFooter.appendChild(document.createElement("br"));
+      railFooter.appendChild(document.createTextNode("阿詀"));
+    }
+
+    renderDiagBanners(kv);
+
     const badge = $("statusBadge");
     badge.classList.remove("paused", "danger");
-    if (pending) {
+    if (zyImpl === "none" || diagReason === "NO_ZYGISK_IMPL") {
+      badge.textContent = "无 Zygisk";
+      badge.classList.add("danger");
+    } else if ((!ready && !zyLoaded) || hotNeedsReboot) {
+      badge.textContent = "未加载·需重启";
+      badge.classList.add("danger");
+    } else if (pending) {
       badge.textContent = "待重启";
       badge.classList.add("paused");
     } else if (!enabled || (!primaryOn && !dualOn)) {
@@ -109,7 +223,7 @@
     }
 
     const banner = $("pendingBanner");
-    if (pending) {
+    if (pending && zyLoaded && !hotNeedsReboot) {
       banner.classList.remove("hidden");
     } else {
       banner.classList.add("hidden");
@@ -139,9 +253,17 @@
     }
 
     const statMod = $("statModState");
-    statMod.classList.remove("ok", "warn");
+    statMod.classList.remove("ok", "warn", "danger");
     const scopeSummary = (primaryOn ? "主开" : "主关") + " / " + (dualOn ? "分身开" : "分身关");
-    if (enabled && ready) {
+    if (zyImpl === "none" || diagReason === "NO_ZYGISK_IMPL") {
+      statMod.textContent = "未启用 Zygisk";
+      statMod.classList.add("danger");
+      $("statModSub").textContent = "请安装并开启 Zygisk";
+    } else if ((!ready && !zyLoaded) || hotNeedsReboot) {
+      statMod.textContent = "未加载 (需重启)";
+      statMod.classList.add("danger");
+      $("statModSub").textContent = zyImpl + " · 请完整重启手机";
+    } else if (enabled && ready) {
       statMod.textContent = (primaryOn || dualOn) ? "运行正常" : "全部关闭";
       statMod.classList.add((primaryOn || dualOn) ? "ok" : "warn");
       $("statModSub").textContent = scopeSummary;
@@ -153,6 +275,12 @@
       statMod.textContent = "已暂停";
       statMod.classList.add("warn");
       $("statModSub").textContent = "总开关已关闭";
+    }
+
+    const aboutZygisk = $("aboutZygisk");
+    if (aboutZygisk) {
+      const loadTag = zyLoaded ? "已加载" : "未加载";
+      aboutZygisk.textContent = zyImpl + " (" + loadTag + ")";
     }
 
     const primaryPid = kv.WECHAT_PRIMARY_PID || "";
@@ -191,6 +319,7 @@
     const ss = String(now.getSeconds()).padStart(2, "0");
     $("lastSyncText").textContent = "已同步 " + hh + ":" + mm + ":" + ss;
 
+    // Live-sync Step 1 badge inside the onboarding checklist card (pure textContent)
     const gBadge1 = $("guideBadge1");
     const gDesc1 = $("guideDesc1");
     const gBtn1 = $("btnGuideScope");

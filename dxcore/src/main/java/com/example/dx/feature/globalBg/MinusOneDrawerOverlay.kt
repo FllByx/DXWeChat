@@ -41,6 +41,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.example.dx.feature.personal.DxUnifiedCardKit
 import com.example.dx.infra.DxConfig
 import com.example.dx.infra.DxFontManager
 import com.example.dx.infra.PrivacyBlurEngine
@@ -365,15 +366,28 @@ internal class MinusOneDrawerOverlay private constructor(
             visibility = View.GONE
         }
         editHeaderBar.addView(TextView(activity).apply {
+            text = "+ 卡片"
+            textSize = 11f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(scheme.primary)
+            includeFontPadding = false
+            setPadding((9f * dp).toInt(), (5f * dp).toInt(), (9f * dp).toInt(), (5f * dp).toInt())
+            background = makeRoundRect(cardBgColor, 999f * dp, dotLineStrokeColor, dotLineStrokePx)
+            layoutParams = LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = (5f * dp).toInt()
+            }
+            setOnClickListener { showAddCardDialog(cardBgColor, dotLineStrokeColor, dotLineStrokePx) }
+        })
+        editHeaderBar.addView(TextView(activity).apply {
             text = "重置"
             textSize = 11f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(scheme.onSurface)
             includeFontPadding = false
-            setPadding((10f * dp).toInt(), (5f * dp).toInt(), (10f * dp).toInt(), (5f * dp).toInt())
+            setPadding((9f * dp).toInt(), (5f * dp).toInt(), (9f * dp).toInt(), (5f * dp).toInt())
             background = makeRoundRect(cardBgColor, 999f * dp, dotLineStrokeColor, dotLineStrokePx)
             layoutParams = LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = (6f * dp).toInt()
+                marginEnd = (5f * dp).toInt()
             }
             setOnClickListener { resetEditableCardLayout() }
         })
@@ -837,6 +851,47 @@ internal class MinusOneDrawerOverlay private constructor(
         for ((id, title, body) in cardDefinitions) {
             cardSlotsById[id] = EditableCardSlot(id, title, body, cardBgColor, dotLineStrokeColor, dotLineStrokePx)
         }
+
+        val personalCardIds = listOf(
+            DxConfig.ME_HUB_CARD_SCHEDULE,
+            DxConfig.ME_HUB_CARD_PICKUP,
+            DxConfig.ME_HUB_CARD_ANNIVERSARY,
+            DxConfig.ME_HUB_CARD_NOTES
+        )
+        val innerDrawerW = (drawerW - (32f * dp).toInt()).coerceAtLeast((220f * dp).toInt())
+        for (pid in personalCardIds) {
+            val body = DxUnifiedCardKit.buildPersonalCardForMinusOne(
+                activity = activity,
+                cardId = pid,
+                scheme = scheme,
+                config = config,
+                containerWidthPx = innerDrawerW,
+                onBeforeNavigate = { action -> closeAnimated(action) },
+                onDataChanged = {
+                    val refreshed = DxUnifiedCardKit.buildPersonalCardForMinusOne(
+                        activity = activity,
+                        cardId = pid,
+                        scheme = scheme,
+                        config = config,
+                        containerWidthPx = innerDrawerW,
+                        onBeforeNavigate = { action -> closeAnimated(action) },
+                        onDataChanged = {}
+                    )
+                    if (refreshed != null) {
+                        val oldSlot = cardSlotsById[pid]
+                        val idx = if (oldSlot != null) cardsContainer.indexOfChild(oldSlot) else -1
+                        val newSlot = EditableCardSlot(pid, DxConfig.cardDisplayName(pid), refreshed, cardBgColor, dotLineStrokeColor, dotLineStrokePx)
+                        cardSlotsById[pid] = newSlot
+                        if (idx >= 0) {
+                            cardsContainer.removeViewAt(idx)
+                            cardsContainer.addView(newSlot, idx)
+                            syncEditableSlotsVisualState()
+                        }
+                    }
+                }
+            ) ?: continue
+            cardSlotsById[pid] = EditableCardSlot(pid, DxConfig.cardDisplayName(pid), body, cardBgColor, dotLineStrokeColor, dotLineStrokePx)
+        }
         hiddenCardIds.clear()
         config?.getMinusOneHiddenCards()?.let { hiddenCardIds.addAll(it) }
         val order = config?.getMinusOneCardOrder() ?: DxConfig.MINUS_ONE_DEFAULT_ORDER
@@ -1262,6 +1317,64 @@ internal class MinusOneDrawerOverlay private constructor(
         footerEditHintTv.text = "长按卡片编辑"
         persistEditableCardLayout()
         syncEditableSlotsVisualState()
+    }
+
+    private fun showAddCardDialog(cardBgColor: Int, strokeColor: Int, strokePx: Int) {
+        val allCards = DxConfig.UNIFIED_ALL_CARDS
+        val currentInContainer = HashSet<String>()
+        for (i in 0 until cardsContainer.childCount) {
+            (cardsContainer.getChildAt(i) as? EditableCardSlot)?.let { slot ->
+                if (slot.cardId !in hiddenCardIds) currentInContainer.add(slot.cardId)
+            }
+        }
+        val labels = allCards.map { (id, name) ->
+            val srcTag = if (id in DxConfig.ME_HUB_DEFAULT_ORDER) "个人空间" else "负一屏"
+            "$name（$srcTag）"
+        }.toTypedArray()
+        val checked = BooleanArray(allCards.size) { i -> allCards[i].first in currentInContainer }
+        try {
+            android.app.AlertDialog.Builder(activity)
+                .setTitle("自定义负一屏卡片（支持全部 9 张卡片自由混排）")
+                .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                    checked[which] = isChecked
+                }
+                .setPositiveButton("应用") { _, _ ->
+                    val nextOrder = ArrayList<String>()
+                    val nextHidden = LinkedHashSet<String>()
+
+                    for (i in 0 until cardsContainer.childCount) {
+                        val id = (cardsContainer.getChildAt(i) as? EditableCardSlot)?.cardId ?: continue
+                        val idx = allCards.indexOfFirst { it.first == id }
+                        if (idx >= 0 && checked[idx]) {
+                            nextOrder.add(id)
+                        } else if (id in DxConfig.MINUS_ONE_DEFAULT_ORDER) {
+                            nextOrder.add(id)
+                            nextHidden.add(id)
+                        }
+                    }
+
+                    for (i in allCards.indices) {
+                        val id = allCards[i].first
+                        if (checked[i] && id !in nextOrder) {
+                            nextOrder.add(id)
+                        }
+                    }
+                    hiddenCardIds.clear()
+                    hiddenCardIds.addAll(nextHidden)
+                    cardsContainer.removeAllViews()
+                    for (id in nextOrder) {
+                        cardSlotsById[id]?.let { slot ->
+                            (slot.parent as? ViewGroup)?.removeView(slot)
+                            cardsContainer.addView(slot)
+                        }
+                    }
+                    persistEditableCardLayout()
+                    syncEditableSlotsVisualState()
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        } catch (_: Throwable) {
+        }
     }
 
     private fun resetEditableCardLayout() {

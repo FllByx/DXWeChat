@@ -17,7 +17,9 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.CheckBox
+import android.widget.CompoundButton
 import android.widget.ImageView
+import android.widget.ProgressBar
 import android.widget.TextView
 import com.example.dx.infra.DxLog
 import org.json.JSONArray
@@ -47,6 +49,9 @@ object AntiRevokeBadgeEngine {
     private val recalledMsgIds = Collections.synchronizedSet(HashSet<Long>())
     private val recalledSvrIds = Collections.synchronizedSet(HashSet<Long>())
     private val recalledTalkerTimes = Collections.synchronizedSet(HashSet<String>())
+    private val recalledSelfMsgIds = Collections.synchronizedSet(HashSet<Long>())
+    private val recalledSelfSvrIds = Collections.synchronizedSet(HashSet<Long>())
+    private val recalledSelfTalkerTimes = Collections.synchronizedSet(HashSet<String>())
     private val persistedList = ArrayList<RecallRecord>(64)
 
     private data class RecallRecord(
@@ -54,7 +59,8 @@ object AntiRevokeBadgeEngine {
         val msgId: Long,
         val msgSvrId: Long,
         val createTime: Long,
-        val capturedAt: Long
+        val capturedAt: Long,
+        val isSelf: Boolean = false
     )
 
     private data class BoundRowMeta(
@@ -62,6 +68,7 @@ object AntiRevokeBadgeEngine {
         val msgSvrId: Long,
         val createTime: Long,
         val talker: String,
+        val isSelfSend: Boolean,
         val bubbleRef: WeakReference<View?>
     )
 
@@ -74,6 +81,8 @@ object AntiRevokeBadgeEngine {
     @Volatile private var getSvrIdMethod: Method? = null
     @Volatile private var getCreateTimeMethod: Method? = null
     @Volatile private var getTalkerMethod: Method? = null
+    @Volatile private var isSendField: Field? = null
+    @Volatile private var getIsSendMethod: Method? = null
 
     fun ensureLoaded(context: Context) {
         if (loaded) return
@@ -92,7 +101,8 @@ object AntiRevokeBadgeEngine {
                             msgId = o.optLong("id", 0L),
                             msgSvrId = o.optLong("svr", 0L),
                             createTime = o.optLong("ct", 0L),
-                            capturedAt = o.optLong("at", 0L)
+                            capturedAt = o.optLong("at", 0L),
+                            isSelf = o.optBoolean("self", false)
                         )
                         indexRecordLocked(rec)
                         persistedList.add(rec)
@@ -106,10 +116,18 @@ object AntiRevokeBadgeEngine {
     }
 
     private fun indexRecordLocked(rec: RecallRecord) {
-        if (rec.msgId > 0L) recalledMsgIds.add(rec.msgId)
-        if (rec.msgSvrId > 0L) recalledSvrIds.add(rec.msgSvrId)
+        if (rec.msgId > 0L) {
+            recalledMsgIds.add(rec.msgId)
+            if (rec.isSelf) recalledSelfMsgIds.add(rec.msgId)
+        }
+        if (rec.msgSvrId > 0L) {
+            recalledSvrIds.add(rec.msgSvrId)
+            if (rec.isSelf) recalledSelfSvrIds.add(rec.msgSvrId)
+        }
         if (rec.talker.isNotBlank() && rec.createTime > 0L) {
-            recalledTalkerTimes.add("${rec.talker}:${rec.createTime}")
+            val key = "${rec.talker}:${rec.createTime}"
+            recalledTalkerTimes.add(key)
+            if (rec.isSelf) recalledSelfTalkerTimes.add(key)
         }
     }
 
@@ -118,7 +136,8 @@ object AntiRevokeBadgeEngine {
         talker: String,
         msgId: Long,
         msgSvrId: Long,
-        createTime: Long
+        createTime: Long,
+        isSelf: Boolean = false
     ) {
         ensureLoaded(context)
         val rec = RecallRecord(
@@ -126,7 +145,8 @@ object AntiRevokeBadgeEngine {
             msgId = msgId,
             msgSvrId = msgSvrId,
             createTime = createTime,
-            capturedAt = System.currentTimeMillis()
+            capturedAt = System.currentTimeMillis(),
+            isSelf = isSelf
         )
         synchronized(lock) {
             indexRecordLocked(rec)
@@ -142,7 +162,9 @@ object AntiRevokeBadgeEngine {
             for ((row, meta) in snap) {
                 if (!row.isAttachedToWindow) continue
                 if (isRecalled(meta.msgId, meta.msgSvrId, meta.createTime, meta.talker)) {
-                    applyBadgeToRow(row, meta.bubbleRef.get())
+                    val rowIsSelf = meta.isSelfSend ||
+                        isSelfRecalled(meta.msgId, meta.msgSvrId, meta.createTime, meta.talker)
+                    applyBadgeToRow(row, meta.bubbleRef.get(), rowIsSelf)
                 }
             }
         }
@@ -160,6 +182,7 @@ object AntiRevokeBadgeEngine {
                         .put("svr", r.msgSvrId)
                         .put("ct", r.createTime)
                         .put("at", r.capturedAt)
+                        .put("self", r.isSelf)
                 )
             }
             val tmp = File(file.parentFile, "$STORE_FILE.tmp")
@@ -179,6 +202,13 @@ object AntiRevokeBadgeEngine {
         return false
     }
 
+    internal fun isSelfRecalled(msgId: Long, msgSvrId: Long, createTime: Long, talker: String): Boolean {
+        if (msgId > 0L && recalledSelfMsgIds.contains(msgId)) return true
+        if (msgSvrId > 0L && recalledSelfSvrIds.contains(msgSvrId)) return true
+        if (talker.isNotBlank() && createTime > 0L && recalledSelfTalkerTimes.contains("$talker:$createTime")) return true
+        return false
+    }
+
     fun onRowBound(context: Context, holder: Any?, msg: Any?) {
         if (holder == null || msg == null) return
         ensureLoaded(context)
@@ -188,13 +218,15 @@ object AntiRevokeBadgeEngine {
             val msgSvrId = readMsgSvrId(msg)
             val createTime = readCreateTime(msg)
             val talker = readTalker(msg)
+            val isSelfSend = readIsSend(msg) == 1
 
             val avatarView = extractAvatarView(holder)
             val bubbleView = findBubbleContentView(root, avatarView)
-            liveBoundRows[root] = BoundRowMeta(msgId, msgSvrId, createTime, talker, WeakReference(bubbleView))
+            liveBoundRows[root] = BoundRowMeta(msgId, msgSvrId, createTime, talker, isSelfSend, WeakReference(bubbleView))
 
             if (isRecalled(msgId, msgSvrId, createTime, talker)) {
-                applyBadgeToRow(root, bubbleView)
+                val rowIsSelf = isSelfSend || isSelfRecalled(msgId, msgSvrId, createTime, talker)
+                applyBadgeToRow(root, bubbleView, rowIsSelf)
             } else {
                 clearBadgeFromRow(root)
             }
@@ -210,7 +242,7 @@ object AntiRevokeBadgeEngine {
         liveBoundRows.clear()
     }
 
-    private fun applyBadgeToRow(root: ViewGroup, bubbleView: View?) {
+    private fun applyBadgeToRow(root: ViewGroup, bubbleView: View?, isSelf: Boolean) {
         val dp = root.resources.displayMetrics.density
         val extraBottomPx = (24f * dp + 0.5f).toInt()
         if (root.getTag(TAG_KEY_ORIG_PAD_BOT) == null) {
@@ -225,11 +257,11 @@ object AntiRevokeBadgeEngine {
         val isDark = (root.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         val existing = root.getTag(TAG_KEY_OVERLAY) as? DotLineRecallOverlayDrawable
         if (existing != null) {
-            existing.update(bubbleView, isDark)
+            existing.update(bubbleView, isDark, isSelf)
             root.invalidate()
             return
         }
-        val overlay = DotLineRecallOverlayDrawable(root, bubbleView, isDark)
+        val overlay = DotLineRecallOverlayDrawable(root, bubbleView, isDark, isSelf)
         root.setTag(TAG_KEY_OVERLAY, overlay)
         overlay.attach()
     }
@@ -259,7 +291,7 @@ object AntiRevokeBadgeEngine {
         fun walk(v: View, depth: Int) {
             if (depth > 6 || v.visibility != View.VISIBLE) return
             if (v === avatarView) return
-            if (v is CheckBox) return
+            if (v is CheckBox || v is CompoundButton || v is ProgressBar) return
             val clsName = v.javaClass.name
             if (clsName.contains("Avatar") || clsName.contains("ChattingTime") || clsName.contains("MaskLayout")) return
 
@@ -375,10 +407,27 @@ object AntiRevokeBadgeEngine {
         return (try { findFieldByName(msg.javaClass, "field_talker")?.get(msg) as? String } catch (_: Throwable) { null }).orEmpty()
     }
 
+    private fun readIsSend(msg: Any): Int {
+        var f = isSendField
+        if (f == null || !f.declaringClass.isInstance(msg)) {
+            f = findFieldByName(msg.javaClass, "field_isSend")
+            if (f != null) isSendField = f
+        }
+        val byField = (try { f?.get(msg) } catch (_: Throwable) { null } as? Number)?.toInt()
+        if (byField != null) return byField
+        var m = getIsSendMethod
+        if (m == null || !m.declaringClass.isInstance(msg)) {
+            m = findNoArgMethod(msg.javaClass, "A0") ?: findNoArgMethod(msg.javaClass, "getIsSend")
+            if (m != null) getIsSendMethod = m
+        }
+        return (try { m?.invoke(msg) } catch (_: Throwable) { null } as? Number)?.toInt() ?: 0
+    }
+
     private class DotLineRecallOverlayDrawable(
         root: ViewGroup,
         bubble: View?,
-        private var isDark: Boolean
+        private var isDark: Boolean,
+        private var isSelf: Boolean
     ) : Drawable() {
         private val rootRef = WeakReference(root)
         private var bubbleRef = WeakReference(bubble)
@@ -420,9 +469,10 @@ object AntiRevokeBadgeEngine {
             syncBounds()
         }
 
-        fun update(bubble: View?, dark: Boolean) {
+        fun update(bubble: View?, dark: Boolean, self: Boolean) {
             bubbleRef = WeakReference(bubble)
             isDark = dark
+            isSelf = self
             syncBounds()
             invalidateSelf()
         }
@@ -486,21 +536,22 @@ object AntiRevokeBadgeEngine {
                 false
             }
 
-            val pillLeft: Float
-            val pillTop: Float
-            if (hasBubbleRect) {
-                pillLeft = rectBuf.left.toFloat()
-                pillTop = (rectBuf.bottom + 4.0f * dp).coerceAtMost(root.height - 21f * dp)
-            } else {
-                pillLeft = 58f * dp
-                pillTop = (root.height - 22f * dp).coerceAtLeast(4f * dp)
-            }
-
-            val caption = "已保留 · 对方已撤回"
+            val caption = if (isSelf) "已保留 · 自己已撤回" else "已保留 · 对方已撤回"
             val textW = textPaint.measureText(caption)
             val iconSize = 10.5f * dp
             val pillH = 18.5f * dp
             val pillW = 7f * dp + iconSize + 4.5f * dp + textW + 8f * dp
+
+            val pillLeft: Float
+            val pillTop: Float
+            if (hasBubbleRect) {
+                pillLeft = if (isSelf) (rectBuf.right - pillW) else rectBuf.left.toFloat()
+                pillTop = (rectBuf.bottom + 4.0f * dp).coerceAtMost(root.height - 21f * dp)
+            } else {
+                pillLeft = if (isSelf) (root.width - 58f * dp - pillW) else 58f * dp
+                pillTop = (root.height - 22f * dp).coerceAtLeast(4f * dp)
+            }
+
             val clampedLeft = pillLeft.coerceIn(8f * dp, (root.width - pillW - 8f * dp).coerceAtLeast(8f * dp))
             val clampedTop = pillTop.coerceIn(2f * dp, (root.height - pillH - 2f * dp).coerceAtLeast(2f * dp))
 

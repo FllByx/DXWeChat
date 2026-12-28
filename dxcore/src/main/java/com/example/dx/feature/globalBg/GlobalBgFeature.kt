@@ -136,6 +136,8 @@ class GlobalBgFeature : BaseDxFeature() {
         private const val TAG_KEY_ORIG_TRANS_Z = 0x5A58425E
         private const val TAG_KEY_PEEK_LAYOUT_WATCH = 0x5A58425F
         private const val TAG_KEY_PEEK_EXPANDED = 0x5A584260
+        private const val TAG_KEY_CHAT_OVERLAY_SHIFT = 0x5A584261
+        private const val TAG_KEY_ORIG_SIZE = 0x5A584262
 
         @Volatile private var cachedCardOpacityPct: Int = 88
         @Volatile private var cachedDotLineStrokeLevel: Int = 1
@@ -144,6 +146,7 @@ class GlobalBgFeature : BaseDxFeature() {
         @Volatile private var cachedChatCardRadiusMode: Int = 1
         @Volatile private var cachedPinnedStarEnabled: Boolean = true
         @Volatile private var cachedLeftHanded: Boolean = false
+        @Volatile private var cachedUiScaleFactor: Float = 1.0f
         @Volatile private var lastConfigCacheSyncMs: Long = 0L
         @Volatile private var lastTouchUptimeMs: Long = 0L
         @Volatile private var lastPcBannerCaptureMs: Long = 0L
@@ -259,6 +262,7 @@ class GlobalBgFeature : BaseDxFeature() {
             cachedChatCapsuleChrome = cfg.isChatCapsuleChromeEnabled()
             cachedChatCapsuleOpacityPct = cfg.getChatCapsuleOpacityPct().coerceIn(0, 100)
             cachedChatChromePeek = cfg.isChatChromePeekEnabled()
+            cachedUiScaleFactor = cfg.uiScaleFactor().coerceIn(0.80f, 1.25f)
         }
 
         @Volatile internal var cachedGlobalCardRadiusDp: Int = 18
@@ -268,16 +272,19 @@ class GlobalBgFeature : BaseDxFeature() {
         @Volatile private var cachedChatChromePeek: Boolean = false
 
         private fun computeEffectiveBannerHeightPx(screenH: Int, dp: Float, cfg: DxConfig? = lastConfig): Int {
+            val uiScale = (cfg?.uiScaleFactor() ?: cachedUiScaleFactor).coerceIn(0.80f, 1.25f)
             val baseH = (screenH * 0.17f).toInt().coerceAtLeast((116f * dp).toInt())
             val pct = (cfg?.getBannerHeightPct() ?: 100).coerceIn(60, 160)
-            return ((baseH * pct) / 100).coerceAtLeast((68f * dp).toInt())
+            val maxSafeH = (screenH * 0.26f).toInt().coerceAtLeast((148f * dp).toInt())
+            return ((baseH * pct * uiScale) / 100f).toInt().coerceIn((68f * dp).toInt(), maxSafeH)
         }
 
         private fun computeBannerOffsetYPx(dp: Float, cfg: DxConfig? = lastConfig): Int =
             ((cfg?.getBannerOffsetYDp() ?: 0).coerceIn(-48, 64) * dp).toInt()
 
         private fun computeEffectiveNavHostHeightPx(extraInset: Int, dp: Float, cfg: DxConfig? = lastConfig): Int {
-            val hDp = (cfg?.getDockHeightDp() ?: 60).coerceIn(38, 88)
+            val uiScale = (cfg?.uiScaleFactor() ?: cachedUiScaleFactor).coerceIn(0.80f, 1.25f)
+            val hDp = ((cfg?.getDockHeightDp() ?: 60) * uiScale).toInt().coerceIn(40, 82)
             val offY = (cfg?.getDockOffsetYDp() ?: 0).coerceIn(-24, 64)
             return ((hDp + 30 + offY.coerceAtLeast(0)) * dp).toInt() + extraInset
         }
@@ -317,7 +324,9 @@ class GlobalBgFeature : BaseDxFeature() {
         private val SKIPPED_ACTIVITY_KEYWORDS = listOf(
             "ScanUI", "Gallery", "Voip", "Video", "Camera", "Record", "Sight",
             "AppBrand", "WebView", "SnsBrowse", "SnsUpload", "WalletPwd",
-            "Lens", "ImagePreview", "CropImage", "Live", "Finder"
+            "Lens", "ImagePreview", "CropImage", "Live", "Finder",
+            "WebWX", "ExtDevice", "LoginDevice", "OnlineDevice", "MultiDevice",
+            "Exdevice", "LiteApp"
         )
 
         data class BgPack(
@@ -876,7 +885,8 @@ class GlobalBgFeature : BaseDxFeature() {
                 )
                 val cardH = cardRect.height().coerceAtLeast(0f)
 
-                radiusPx = min(globalRadiusDp * dp, cardH * 0.48f)
+                val uiScale = cachedUiScaleFactor.coerceIn(0.82f, 1.20f)
+                radiusPx = min(globalRadiusDp * dp * uiScale, cardH * 0.48f)
                 cardPath.reset()
                 cardPath.addRoundRect(cardRect, radiusPx, radiusPx, Path.Direction.CW)
             }
@@ -888,7 +898,8 @@ class GlobalBgFeature : BaseDxFeature() {
 
             private fun drawPinnedStarBadge(canvas: Canvas) {
                 if (!isPinned || cardRect.width() < 120f * dp || cardRect.height() < 40f * dp) return
-                val outerR = 7.4f * dp
+                val starScale = cachedUiScaleFactor.coerceIn(0.85f, 1.18f)
+                val outerR = 7.4f * dp * starScale
                 val innerR = outerR * 0.45f
 
                 val rightOffset = if (hasBottomRightIcon) 38f * dp else 20.5f * dp
@@ -1168,12 +1179,16 @@ class GlobalBgFeature : BaseDxFeature() {
         }
 
         private class ChatFooterBtnCircleDrawable(
-            btn: View,
+            host: ViewGroup,
+            btns: List<View>,
+            inputPill: View?,
             fillColor: Int,
             strokeColor: Int,
             private val dp: Float
         ) : Drawable() {
-            private val btnRef = WeakReference(btn)
+            private val hostRef = WeakReference(host)
+            private var btnRefs: List<WeakReference<View>> = btns.map { WeakReference(it) }
+            private var pillRef: WeakReference<View>? = inputPill?.let { WeakReference(it) }
             private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL
                 color = fillColor
@@ -1184,27 +1199,86 @@ class GlobalBgFeature : BaseDxFeature() {
                 color = strokeColor
             }
 
-            fun updateColors(newFill: Int, newStroke: Int, strokeDp: Float): Boolean {
+            fun updateTargets(btns: List<View>, inputPill: View?, newFill: Int, newStroke: Int, strokeDp: Float): Boolean {
+                btnRefs = btns.map { WeakReference(it) }
+                pillRef = inputPill?.let { WeakReference(it) }
                 val sw = strokeDp * dp
-                if (fillPaint.color == newFill && strokePaint.color == newStroke && kotlin.math.abs(strokePaint.strokeWidth - sw) < 0.2f) {
-                    return false
-                }
+                val changed = fillPaint.color != newFill ||
+                    strokePaint.color != newStroke ||
+                    kotlin.math.abs(strokePaint.strokeWidth - sw) >= 0.2f
                 fillPaint.color = newFill
                 strokePaint.color = newStroke
                 strokePaint.strokeWidth = sw
-                return true
+                return changed
+            }
+
+            private fun offsetRelativeToHost(v: View, host: ViewGroup): FloatArray? {
+                var cur: View? = v
+                var ox = 0f
+                var oy = 0f
+                var hops = 0
+                while (cur != null && cur !== host && hops++ < 16) {
+                    if (cur.visibility != View.VISIBLE || cur.alpha <= 0.05f) return null
+                    ox += cur.left + cur.translationX
+                    oy += cur.top + cur.translationY
+                    cur = cur.parent as? View
+                }
+                if (cur !== host) return null
+                return floatArrayOf(ox, oy)
             }
 
             override fun draw(canvas: Canvas) {
-                val b = btnRef.get() ?: return
-                if (b.visibility != View.VISIBLE || b.width <= 0 || b.height <= 0) return
-                val cx = b.left + b.width * 0.5f
-                val cy = b.top + b.height * 0.5f
+                val host = hostRef.get() ?: return
+                val hostW = host.width.toFloat()
+                val hostH = host.height.toFloat()
+                if (hostW <= 0f || hostH <= 0f) return
 
-                val r = (max(b.width, b.height) * 0.5f + 3.5f * dp).coerceIn(16f * dp, 19.5f * dp)
-                canvas.drawCircle(cx, cy, r, fillPaint)
-                if (strokePaint.strokeWidth > 0.1f && Color.alpha(strokePaint.color) > 0) {
-                    canvas.drawCircle(cx, cy, r, strokePaint)
+                val cxs = FloatArray(btnRefs.size)
+                val cys = FloatArray(btnRefs.size)
+                var count = 0
+                for (ref in btnRefs) {
+                    val b = ref.get() ?: continue
+                    if (b.visibility != View.VISIBLE || b.width <= 0 || b.height <= 0) continue
+                    val off = offsetRelativeToHost(b, host) ?: continue
+                    cxs[count] = off[0] + b.width * 0.5f
+                    cys[count] = off[1] + b.height * 0.5f
+                    count++
+                }
+                if (count == 0) return
+
+                val pill = pillRef?.get()
+                val baseR = if (pill != null && pill.visibility == View.VISIBLE && pill.height in (28 * dp).toInt()..(48 * dp).toInt()) {
+                    (pill.height * 0.5f).coerceIn(17.5f * dp, 19.5f * dp)
+                } else {
+                    18.5f * dp
+                }
+                val edgePad = strokePaint.strokeWidth * 0.5f + 1.0f * dp
+                var uniformR = baseR
+                for (i in 0 until count) {
+                    val cx = cxs[i]
+                    val cy = cys[i]
+                    val maxEdge = minOf(cx - edgePad, hostW - cx - edgePad, cy - edgePad, hostH - cy - edgePad)
+                    if (maxEdge > 12f * dp) {
+                        uniformR = minOf(uniformR, maxEdge)
+                    }
+                    for (j in i + 1 until count) {
+                        if (kotlin.math.abs(cys[i] - cys[j]) < 14f * dp) {
+                            val dist = kotlin.math.abs(cxs[i] - cxs[j])
+                            val maxHalf = dist * 0.5f - 1.75f * dp
+                            if (maxHalf > 12f * dp) {
+                                uniformR = minOf(uniformR, maxHalf)
+                            }
+                        }
+                    }
+                }
+                uniformR = uniformR.coerceIn(14f * dp, 19.5f * dp)
+
+                val drawStroke = strokePaint.strokeWidth > 0.1f && Color.alpha(strokePaint.color) > 0
+                for (i in 0 until count) {
+                    canvas.drawCircle(cxs[i], cys[i], uniformR, fillPaint)
+                    if (drawStroke) {
+                        canvas.drawCircle(cxs[i], cys[i], uniformR, strokePaint)
+                    }
                 }
             }
 
@@ -2042,6 +2116,10 @@ class GlobalBgFeature : BaseDxFeature() {
                 name.contains("CollectMainUI", ignoreCase = true) ||
                 name.contains("CollectHKMainUI", ignoreCase = true) ||
                 name.contains("CollectQrCode", ignoreCase = true) ||
+                name.contains("WalletBalance", ignoreCase = true) ||
+                name.contains(".plugin.wallet.balance.", ignoreCase = true) ||
+                name.contains("WalletIndexUI", ignoreCase = true) ||
+                name.contains("WalletBaseUI", ignoreCase = true) ||
                 name.contains("WalletLqt", ignoreCase = true) ||
                 name.contains(".lqt.", ignoreCase = true) ||
                 name.contains(".plugin.remittance.", ignoreCase = true) ||
@@ -2052,6 +2130,7 @@ class GlobalBgFeature : BaseDxFeature() {
                 name.contains("WalletBalanceFetch", ignoreCase = true) ||
                 name.contains("WalletBalanceSave", ignoreCase = true) ||
                 name.contains("F2fDynamicCode", ignoreCase = true) ||
+                name.startsWith("com.tencent.kinda.") ||
                 name.endsWith("UIPageFragmentActivity")
             ) {
                 return true
@@ -2094,6 +2173,78 @@ class GlobalBgFeature : BaseDxFeature() {
                 ""
             }
             return isSecurePayActivityDescriptor(name, extraStr)
+        }
+
+        private fun isWalletOrPayActivity(activity: Activity): Boolean {
+            val name = activity.javaClass.name
+            return isSecurePayCodeActivity(activity) ||
+                name.contains("Wallet", ignoreCase = true) ||
+                name.contains("Kinda", ignoreCase = true) ||
+                name.contains("CollectMainUI", ignoreCase = true) ||
+                name.contains("MallIndexUI", ignoreCase = true) ||
+                name.contains(".plugin.wallet", ignoreCase = true) ||
+                name.contains(".plugin.offline.", ignoreCase = true) ||
+                name.contains(".plugin.collect.", ignoreCase = true) ||
+                name.contains(".plugin.remittance.", ignoreCase = true) ||
+                name.endsWith("PayUI")
+        }
+
+        private fun ensureSolidOpaqueWalletBackdrop(activity: Activity) {
+            try {
+                val win = activity.window ?: return
+                val attrs = win.attributes
+                if (win.isFloating) return
+                val isDimDialog = attrs != null &&
+                    ((attrs.flags and WindowManager.LayoutParams.FLAG_DIM_BEHIND) != 0) &&
+                    attrs.dimAmount > 0.05f &&
+                    attrs.height != WindowManager.LayoutParams.MATCH_PARENT
+                if (isDimDialog) return
+
+                val decor = win.decorView as? ViewGroup ?: return
+                val solidColor = if (isNightMode(activity)) 0xFF111111.toInt() else Color.WHITE
+
+                fun isTransparentOrStripped(bg: Drawable?): Boolean =
+                    bg == null ||
+                        bg is TransparentSentinelDrawable ||
+                        bg is GlobalBgBackdropDrawable ||
+                        (bg is ColorDrawable && Color.alpha(bg.color) < 255)
+
+                if (isTransparentOrStripped(decor.background)) {
+                    win.setBackgroundDrawable(ColorDrawable(solidColor))
+                }
+                if (decor.willNotDraw()) decor.setWillNotDraw(false)
+
+                if (decor.childCount > 0) {
+                    val child0 = decor.getChildAt(0)
+                    if (child0 != null && isTransparentOrStripped(child0.background)) {
+                        child0.setBackgroundColor(solidColor)
+                    }
+                }
+
+                val content = decor.findViewById<View>(android.R.id.content)
+                if (content != null) {
+                    if (isTransparentOrStripped(content.background)) {
+                        content.setBackgroundColor(solidColor)
+                    }
+                    if (content is ViewGroup && content.childCount > 0) {
+                        val rootContent = content.getChildAt(0)
+                        if (rootContent != null) {
+                            if (isTransparentOrStripped(rootContent.background)) {
+                                rootContent.setBackgroundColor(solidColor)
+                            }
+                            if (rootContent is ViewGroup && rootContent.javaClass.name.endsWith("SwipeBackLayout")) {
+                                for (i in 0 until rootContent.childCount) {
+                                    val swChild = rootContent.getChildAt(i) ?: continue
+                                    if (isTransparentOrStripped(swChild.background)) {
+                                        swChild.setBackgroundColor(solidColor)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
         }
 
         internal fun shouldApplyToActivity(activity: Activity): Boolean {
@@ -2886,9 +3037,21 @@ class GlobalBgFeature : BaseDxFeature() {
             }
 
             if (clsName == "io.flutter.embedding.android.FlutterView") {
-                setSentinelBg(v, Color.TRANSPARENT)
-                applyFlutterWallpaperKey(v, isNight)
-                registerBarForDecor(decor, v, BAR_KIND_FLUTTER_VIEW)
+                val hostActName = unwrapActivity(v.context)?.javaClass?.simpleName.orEmpty()
+                val isVerifiedBizFlutter = hostActName.contains("BizFlutter") || hostActName.contains("BrandService")
+                if (isVerifiedBizFlutter) {
+                    setSentinelBg(v, Color.TRANSPARENT)
+                    applyFlutterWallpaperKey(v, isNight)
+                    registerBarForDecor(decor, v, BAR_KIND_FLUTTER_VIEW)
+                }
+                return
+            }
+            if (v is android.webkit.WebView ||
+                v is android.view.SurfaceView ||
+                clsName.contains("LiteApp", ignoreCase = true) ||
+                clsName.contains("WebView", ignoreCase = true) ||
+                clsName.endsWith("KindaPlatformLayout")
+            ) {
                 return
             }
 
@@ -2941,12 +3104,9 @@ class GlobalBgFeature : BaseDxFeature() {
                         val gpName = grandParent?.javaClass?.name.orEmpty()
                         val isChatSlideHost = gpName.endsWith("TestTimeForChatting")
                         val isVasSlideHost = gpName.endsWith("VASFragmentContainerView") || gpName.endsWith("VASRootLayout")
-                        val hasKindaRoot = (0 until v.childCount).any {
-                            v.getChildAt(it)?.javaClass?.name?.endsWith("KindaPlatformLayout") == true
-                        }
-                        if (isChatSlideHost || isVasSlideHost || hasKindaRoot) {
+                        if (isChatSlideHost || isVasSlideHost) {
                             ensureBgCanvasInHost(v, isNight)
-                            if (grandParent != null && (hasKindaRoot || isVasSlideHost)) {
+                            if (grandParent != null && isVasSlideHost) {
                                 watchOverlayContainerOnce(decor, grandParent)
                             }
                         }
@@ -3091,7 +3251,6 @@ class GlobalBgFeature : BaseDxFeature() {
                         if (clsName.contains("ProfileDispatchTouchEventLayout") ||
                             clsName.contains("TouchableLayout") ||
                             clsName.endsWith("MainUIView") ||
-                            clsName.endsWith("KindaPlatformLayout") ||
                             v.height > (400 * dp).toInt()
                         ) {
                             registerBarForDecor(decor, v, BAR_KIND_TRANSPARENT)
@@ -4006,10 +4165,13 @@ class GlobalBgFeature : BaseDxFeature() {
             navBar.updateTheme(isNight, darkCard, scheme)
             navBar.setLeftHanded(cachedLeftHanded)
             lastConfig?.let { cfg ->
+                val uiScale = cfg.uiScaleFactor().coerceIn(0.80f, 1.25f)
+                val scaledDockH = (cfg.getDockHeightDp() * uiScale).toInt().coerceIn(40, 82)
+                val scaledDockScalePct = (cfg.getDockScalePct() * uiScale).toInt().coerceIn(70, 130)
                 navBar.setDiyLayout(
                     offsetYDp = cfg.getDockOffsetYDp(),
-                    heightDp = cfg.getDockHeightDp(),
-                    scalePct = cfg.getDockScalePct(),
+                    heightDp = scaledDockH,
+                    scalePct = scaledDockScalePct,
                     widthPct = cfg.getDockWidthPct()
                 )
             }
@@ -4922,7 +5084,9 @@ class GlobalBgFeature : BaseDxFeature() {
             val w = chatHost.width.takeIf { it > 0 } ?: chatHost.resources.displayMetrics.widthPixels
             val h = chatHost.height.takeIf { it > 0 } ?: chatHost.resources.displayMetrics.heightPixels
 
-            val durMs = (680L * (1f - fromP)).toLong().coerceIn(180L, 680L)
+            val scaledBaseEnterMs = lastConfig?.scaleChatTransitionDuration(680L) ?: 680L
+            val minEnterMs = (scaledBaseEnterMs * 0.26f).toLong().coerceIn(50L, 180L)
+            val durMs = (scaledBaseEnterMs * (1f - fromP)).toLong().coerceIn(minEnterMs, scaledBaseEnterMs.coerceAtLeast(minEnterMs))
             val smoothLinear = PathInterpolator(0.25f, 0.10f, 0.25f, 0.98f)
             val decRef = WeakReference(decor)
 
@@ -5080,7 +5244,9 @@ class GlobalBgFeature : BaseDxFeature() {
             syncFloatingNavBar(decor, isEffectiveDark(decor.context), isDarkCardTheme())
 
             var chatHostHidden = false
-            val durMs = (640L * fromP).toLong().coerceIn(180L, 640L)
+            val scaledBaseExitMs = lastConfig?.scaleChatTransitionDuration(640L) ?: 640L
+            val minExitMs = (scaledBaseExitMs * 0.28f).toLong().coerceIn(50L, 180L)
+            val durMs = (scaledBaseExitMs * fromP).toLong().coerceIn(minExitMs, scaledBaseExitMs.coerceAtLeast(minExitMs))
             val smoothLinear = PathInterpolator(0.25f, 0.10f, 0.25f, 0.98f)
             val hostRef = WeakReference(chatHost)
             val decRef = WeakReference(decor)
@@ -5264,7 +5430,17 @@ class GlobalBgFeature : BaseDxFeature() {
                     inputPillTarget.clipToPadding = true
                 }
             }
-            val btnCircleParents = HashSet<ViewGroup>(4)
+            val footerActionBtns = ArrayList<View>(4)
+            fun isInsideInputPill(v: View): Boolean {
+                val pill = inputPillTarget ?: return false
+                var cur: View? = v
+                var hops = 0
+                while (cur != null && hops++ < 8) {
+                    if (cur === pill) return true
+                    cur = cur.parent as? View
+                }
+                return false
+            }
             fun walk(node: View, depth: Int) {
                 if (depth > 14) return
                 val name = node.javaClass.name
@@ -5356,6 +5532,7 @@ class GlobalBgFeature : BaseDxFeature() {
                 }
                 if (node is ImageView) {
                     val isFooterActionBtn = useCapsuleDock && scheme != null &&
+                        !isInsideInputPill(node) &&
                         (node is android.widget.ImageButton || name.endsWith("WeImageButton")) &&
                         node.visibility == View.VISIBLE &&
                         node.width in (20 * dp).toInt()..(52 * dp).toInt() &&
@@ -5365,23 +5542,7 @@ class GlobalBgFeature : BaseDxFeature() {
                         if (node.background !is TransparentSentinelDrawable) {
                             setSentinelBg(node, Color.TRANSPARENT)
                         }
-                        val parentVg = node.parent as? ViewGroup
-                        if (parentVg != null) {
-                            btnCircleParents.add(parentVg)
-                            if (parentVg.clipChildren) parentVg.clipChildren = false
-                            if (parentVg.clipToPadding) parentVg.clipToPadding = false
-                            val (fillCol, strokeCol, strokeDp) = resolveChatCapsuleColors(scheme!!)
-                            val curPbg = parentVg.background
-                            if (curPbg is ChatFooterBtnCircleDrawable) {
-                                if (curPbg.updateColors(fillCol, strokeCol, strokeDp)) parentVg.invalidate()
-                            } else {
-                                if (parentVg.getTag(TAG_KEY_ORIG_BG) == null) {
-                                    parentVg.setTag(TAG_KEY_ORIG_BG, curPbg ?: NullBgSentinel)
-                                    modifiedViews.add(parentVg)
-                                }
-                                parentVg.background = ChatFooterBtnCircleDrawable(node, fillCol, strokeCol, dp)
-                            }
-                        }
+                        footerActionBtns.add(node)
                         node.setTag(TAG_KEY_ICON_TINTED, true)
                         modifiedViews.add(node)
                         node.setColorFilter(scheme!!.onSurface, PorterDuff.Mode.SRC_IN)
@@ -5401,7 +5562,7 @@ class GlobalBgFeature : BaseDxFeature() {
                     return
                 }
                 if (node is ViewGroup) {
-                    if (node !== inputPillTarget && node !in btnCircleParents && node.background !is ChatFooterBtnCircleDrawable) {
+                    if (node !== inputPillTarget && node !== footer) {
                         val bg = node.background
                         if (bg !is TransparentSentinelDrawable) {
                             setSentinelBg(node, Color.TRANSPARENT)
@@ -5424,6 +5585,27 @@ class GlobalBgFeature : BaseDxFeature() {
                 }
             }
             walk(footer, 0)
+            if (footer is ViewGroup) {
+                if (useCapsuleDock && scheme != null && footerActionBtns.isNotEmpty()) {
+                    val (fillCol, strokeCol, strokeDp) = resolveChatCapsuleColors(scheme)
+                    val curFbg = footer.background
+                    if (curFbg is ChatFooterBtnCircleDrawable) {
+                        curFbg.updateTargets(footerActionBtns, inputPillTarget, fillCol, strokeCol, strokeDp)
+                        footer.invalidate()
+                    } else {
+                        if (footer.getTag(TAG_KEY_ORIG_BG) == null) {
+                            footer.setTag(TAG_KEY_ORIG_BG, curFbg ?: NullBgSentinel)
+                            modifiedViews.add(footer)
+                        }
+                        footer.background = ChatFooterBtnCircleDrawable(
+                            footer, footerActionBtns, inputPillTarget, fillCol, strokeCol, dp
+                        )
+                    }
+                } else if (footer.background !is TransparentSentinelDrawable) {
+                    setSentinelBg(footer, Color.TRANSPARENT)
+                    registerBarForDecor(decor, footer, BAR_KIND_TRANSPARENT)
+                }
+            }
         }
 
         private fun isChatActionBar(actionBar: View): Boolean {
@@ -5474,6 +5656,50 @@ class GlobalBgFeature : BaseDxFeature() {
             }
         }
 
+        private fun isShortUnreadBadgeOnly(v: View, depth: Int = 0): Boolean {
+            var foundAny = false
+            var allBadges = true
+            fun scan(node: View, d: Int) {
+                if (!allBadges || d > 4 || node.visibility != View.VISIBLE) return
+                if (node is TextView) {
+                    val t = node.text?.toString()?.trim().orEmpty()
+                    if (t.isNotEmpty()) {
+                        foundAny = true
+                        val badgeLike = t.length <= 5 && t.all { it.isDigit() || it == '+' || it == '(' || it == ')' || it == '·' }
+                        if (!badgeLike) allBadges = false
+                    }
+                    return
+                }
+                if (node is ViewGroup) {
+                    for (i in 0 until node.childCount) {
+                        scan(node.getChildAt(i) ?: continue, d + 1)
+                    }
+                }
+            }
+            scan(v, depth)
+            return foundAny && allBadges
+        }
+
+        private fun totalVisibleTextLength(v: View, depth: Int = 0): Int {
+            if (depth > 5 || v.visibility != View.VISIBLE) return 0
+            if (v is TextView) return v.text?.toString()?.trim()?.length ?: 0
+            if (v.javaClass.name.endsWith("NoMeasuredTextView") || v.javaClass.name.contains("Neat7extView") || v.javaClass.name.endsWith("NeatTextView")) {
+                return try {
+                    val m = v.javaClass.getMethod("getText")
+                    (m.invoke(v)?.toString()?.trim()?.length ?: 0).coerceAtLeast(1)
+                } catch (_: Throwable) {
+                    1
+                }
+            }
+            var sum = 0
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    sum += totalVisibleTextLength(v.getChildAt(i) ?: continue, depth + 1)
+                }
+            }
+            return sum
+        }
+
         private fun styleChatCapsuleActionBar(
             decor: ViewGroup,
             bar: ViewGroup,
@@ -5485,16 +5711,24 @@ class GlobalBgFeature : BaseDxFeature() {
 
             var row: ViewGroup? = null
             fun findRow(vg: ViewGroup, depth: Int) {
-                if (row != null || depth > 5) return
+                if (row != null || depth > 6) return
                 var visChildren = 0
                 var hasText = false
+                var singleWideContainer: ViewGroup? = null
                 for (i in 0 until vg.childCount) {
                     val c = vg.getChildAt(i) ?: continue
                     if (c.visibility != View.VISIBLE || c.width <= 0) continue
                     visChildren++
                     if (hasNonEmptyTextView(c, depth = 0)) hasText = true
+                    if (c is ViewGroup && vg.width > 0 && c.width >= (vg.width * 0.90f).toInt()) {
+                        singleWideContainer = c
+                    }
                 }
-                if (visChildren >= 2 && hasText && vg.height in (32 * dp).toInt()..(76 * dp).toInt()) {
+                if (visChildren == 1 && singleWideContainer != null) {
+                    findRow(singleWideContainer, depth + 1)
+                    if (row != null) return
+                }
+                if (visChildren >= 2 && hasText && vg.height in (32 * dp).toInt()..(80 * dp).toInt()) {
                     row = vg
                     return
                 }
@@ -5509,11 +5743,14 @@ class GlobalBgFeature : BaseDxFeature() {
             val rowW = targetRow.width
             if (rowW <= 0) return
 
-            val items = ArrayList<View>(4)
+            val items = ArrayList<View>(6)
             for (i in 0 until targetRow.childCount) {
                 val c = targetRow.getChildAt(i) ?: continue
                 if (c.visibility != View.VISIBLE || c.width <= 0 || c.height <= 0) continue
-                if (c.width > (rowW * 0.85f).toInt()) continue
+
+                if (c.width >= (rowW * 0.94f).toInt() && !hasNonEmptyTextView(c, depth = 0) && !hasChildImageView(c)) {
+                    continue
+                }
                 items.add(c)
             }
             if (items.isEmpty()) return
@@ -5523,19 +5760,56 @@ class GlobalBgFeature : BaseDxFeature() {
             var rightSlot: View? = null
             var centerSlot: View? = null
 
-            for (c in items) {
-                val hasTxt = hasNonEmptyTextView(c, depth = 0)
-                if (!hasTxt && c.left < rowW / 3 && leftSlot == null) {
-                    leftSlot = c
-                } else if (!hasTxt && c.right > (rowW * 2) / 3) {
-                    rightSlot = c
-                } else if (hasTxt && centerSlot == null) {
-                    centerSlot = c
+            val first = items.firstOrNull()
+            if (first != null && first.left < rowW / 3) {
+                val firstHasTxt = hasNonEmptyTextView(first, depth = 0)
+                val firstIsBackWithBadge = hasChildImageView(first) && isShortUnreadBadgeOnly(first)
+                val anotherHasTitle = items.any { it !== first && hasNonEmptyTextView(it, depth = 0) && it.left < (rowW * 3) / 4 }
+                if (!firstHasTxt || firstIsBackWithBadge || anotherHasTitle) {
+                    leftSlot = first
                 }
             }
-            if (leftSlot == null && items.first() !== centerSlot) leftSlot = items.first()
-            if (rightSlot == null && items.size >= 2 && items.last() !== centerSlot && items.last() !== leftSlot) {
-                rightSlot = items.last()
+
+            val last = items.lastOrNull()
+            if (last != null && last !== leftSlot && last.right > (rowW * 2) / 3) {
+                val lastHasTxt = hasNonEmptyTextView(last, depth = 0)
+                val anotherHasTitle = items.any { it !== leftSlot && it !== last && hasNonEmptyTextView(it, depth = 0) }
+                if (!lastHasTxt || (last.width < rowW / 3 && anotherHasTitle)) {
+                    rightSlot = last
+                }
+            }
+
+            var bestTitleLen = -1
+            for (c in items) {
+                if (c === leftSlot || c === rightSlot) continue
+                if (hasNonEmptyTextView(c, depth = 0)) {
+                    val len = totalVisibleTextLength(c)
+                    if (len > bestTitleLen) {
+                        bestTitleLen = len
+                        centerSlot = c
+                    }
+                }
+            }
+
+            val ls = leftSlot
+            if (centerSlot == null && ls is ViewGroup && ls.childCount >= 2) {
+                val subVis = ArrayList<View>(ls.childCount)
+                for (i in 0 until ls.childCount) {
+                    val ch = ls.getChildAt(i) ?: continue
+                    if (ch.visibility == View.VISIBLE && ch.width > 0 && ch.height > 0) subVis.add(ch)
+                }
+                subVis.sortBy { it.left }
+                if (subVis.size >= 2) {
+                    val backCand = subVis.first()
+                    val titleCand = subVis.drop(1).maxByOrNull { totalVisibleTextLength(it) }
+                    if (titleCand != null && hasNonEmptyTextView(titleCand, depth = 0) && !isShortUnreadBadgeOnly(titleCand)) {
+                        if (ls.background is ChatCapsulePillDrawable || isNeutralDrawable(ls.background, allowComplex = true)) {
+                            setSentinelBg(ls, Color.TRANSPARENT)
+                        }
+                        leftSlot = backCand
+                        centerSlot = titleCand
+                    }
+                }
             }
 
             val rowOrigPad = (targetRow.getTag(TAG_KEY_ORIG_PADDING) as? IntArray) ?: intArrayOf(
@@ -5549,11 +5823,12 @@ class GlobalBgFeature : BaseDxFeature() {
             if (targetRow.paddingLeft != wantRowL || targetRow.paddingRight != wantRowR) {
                 targetRow.setPadding(wantRowL, rowOrigPad[1], wantRowR, rowOrigPad[3])
             }
-            val circleMinPx = (44f * dp).toInt()
+            val uiCapScale = cachedUiScaleFactor.coerceIn(0.88f, 1.12f)
+            val circleMinPx = (44f * dp * uiCapScale).toInt().coerceIn((40f * dp).toInt(), (48f * dp).toInt())
 
             var leftCapsuleView: View? = null
             leftSlot?.let { lv ->
-                val innerIndicator: View? = if (lv is ViewGroup && lv.width > (58f * dp).toInt()) {
+                val innerIndicator: View? = if (lv is ViewGroup && lv.width > (58f * dp).toInt() && !isShortUnreadBadgeOnly(lv)) {
                     var found: View? = null
                     for (i in 0 until lv.childCount) {
                         val ch = lv.getChildAt(i) ?: continue
@@ -5563,10 +5838,19 @@ class GlobalBgFeature : BaseDxFeature() {
                         }
                     }
                     found
+                } else if (lv is ViewGroup && lv.width > (78f * dp).toInt()) {
+                    var found: View? = null
+                    for (i in 0 until lv.childCount) {
+                        val ch = lv.getChildAt(i) ?: continue
+                        if (ch.visibility == View.VISIBLE && ch is ViewGroup && ch.width > 0 && hasChildImageView(ch)) {
+                            found = ch
+                            break
+                        }
+                    }
+                    found
                 } else null
 
                 if (innerIndicator != null) {
-
                     if (lv.background is ChatCapsulePillDrawable || isNeutralDrawable(lv.background, allowComplex = true)) {
                         setSentinelBg(lv, Color.TRANSPARENT)
                     }
@@ -5592,72 +5876,224 @@ class GlobalBgFeature : BaseDxFeature() {
             }
 
             centerSlot?.let { cv ->
-                val actualLeftRight = when {
-                    leftCapsuleView != null && leftSlot != null && leftCapsuleView !== leftSlot ->
-                        leftSlot.left + leftCapsuleView!!.right
-                    leftSlot != null -> leftSlot.right
-                    else -> (56f * dp).toInt()
+                val leftCapRightInRow = run {
+                    val lc = leftCapsuleView ?: leftSlot
+                    if (lc == null) {
+                        (56f * dp).toInt()
+                    } else {
+                        var relLeft = lc.left
+                        var p = lc.parent
+                        var hops = 0
+                        while (p is View && p !== targetRow && hops++ < 4) {
+                            relLeft += p.left
+                            p = p.parent
+                        }
+                        val lcW = max(lc.width, lc.measuredWidth).coerceAtLeast(circleMinPx)
+                        relLeft + lcW
+                    }
                 }
-                val leftEdge = max(actualLeftRight, (54f * dp).toInt())
-                val rightEdge = min(rightSlot?.left ?: (rowW - (54f * dp).toInt()), rowW - (54f * dp).toInt())
-                val safeLeft = (leftEdge + (10f * dp).toInt()).coerceAtMost(rowW / 2 - (40f * dp).toInt())
-                val safeRight = (rightEdge - (10f * dp).toInt()).coerceAtLeast(safeLeft + (72f * dp).toInt())
+                val rightCapLeftInRow = run {
+                    val rc = rightSlot
+                    if (rc == null) {
+                        rowW - (56f * dp).toInt()
+                    } else {
+                        var relLeft = rc.left
+                        var p = rc.parent
+                        var hops = 0
+                        while (p is View && p !== targetRow && hops++ < 4) {
+                            relLeft += p.left
+                            p = p.parent
+                        }
+                        relLeft
+                    }
+                }
+
+                val leftEdge = max(leftCapRightInRow, wantRowL + circleMinPx)
+                val rightEdge = min(rightCapLeftInRow, rowW - wantRowR - circleMinPx)
+                val gapPx = (8f * dp).toInt()
+                val safeLeft = (leftEdge + gapPx).coerceAtMost(rowW / 2 - (36f * dp).toInt())
+                val safeRight = (rightEdge - gapPx).coerceAtLeast(safeLeft + (72f * dp).toInt())
                 val rawAvailW = (safeRight - safeLeft).coerceAtLeast((72f * dp).toInt())
+
                 val cvLp = cv.layoutParams
                 val isCenteredHoriz = (cvLp is RelativeLayout.LayoutParams) && (
                     cvLp.getRule(RelativeLayout.CENTER_HORIZONTAL) != 0 ||
                         cvLp.getRule(RelativeLayout.CENTER_IN_PARENT) != 0
                     )
-                val maxCenterW = if (isCenteredHoriz) {
-                    val halfAvail = min(rowW / 2 - safeLeft, safeRight - rowW / 2).coerceAtLeast((44f * dp).toInt())
-                    min(rawAvailW, halfAvail * 2).coerceAtLeast((88f * dp).toInt())
+                val symMaxW = min(rowW / 2 - safeLeft, safeRight - rowW / 2).coerceAtLeast((36f * dp).toInt()) * 2
+                val maxCenterW = if (isCenteredHoriz && symMaxW >= (128f * dp).toInt()) {
+                    min(rawAvailW, symMaxW)
                 } else {
                     rawAvailW
-                }
-                val minCenterW = min((96f * dp).toInt(), maxCenterW)
+                }.coerceAtLeast((72f * dp).toInt())
+                val minCenterW = min((88f * dp).toInt(), maxCenterW)
 
-                if (cv.minimumWidth < minCenterW) cv.minimumWidth = minCenterW
+                if (cv.minimumWidth != minCenterW) cv.minimumWidth = minCenterW
                 if (cv is LinearLayout) cv.gravity = Gravity.CENTER
                 if (cv is ViewGroup) {
                     cv.clipChildren = true
                     cv.clipToPadding = true
                 }
-                applyChatCapsulePillBg(cv, scheme, dp, cornerRadiusDp = 22f, padXDp = 6f, padYDp = 4f)
+                applyChatCapsulePillBg(cv, scheme, dp, cornerRadiusDp = 22f, padXDp = 4f, padYDp = 4f)
                 val origPad = (cv.getTag(TAG_KEY_ORIG_PADDING) as? IntArray) ?: intArrayOf(
                     cv.paddingLeft, cv.paddingTop, cv.paddingRight, cv.paddingBottom
                 ).also {
                     cv.setTag(TAG_KEY_ORIG_PADDING, it)
                     modifiedViews.add(cv)
                 }
-                val wantL = max(origPad[0], (16f * dp).toInt())
-                val wantR = max(origPad[2], (16f * dp).toInt())
+                val wantL = max(origPad[0], (14f * dp).toInt())
+                val wantR = max(origPad[2], (14f * dp).toInt())
                 if (cv.paddingLeft != wantL || cv.paddingRight != wantR) {
                     cv.setPadding(wantL, origPad[1], wantR, origPad[3])
                 }
 
                 val siblingExtraPx = estimateCenterCapsuleSiblingWidth(cv, dp)
-                val maxTextPx = (maxCenterW - wantL - wantR - siblingExtraPx - (8f * dp).toInt())
-                    .coerceAtLeast((56f * dp).toInt())
+                val maxTextPx = (maxCenterW - wantL - wantR - siblingExtraPx - (6f * dp).toInt())
+                    .coerceAtLeast((48f * dp).toInt())
                 clampChatTitleTexts(cv, maxTextPx)
+
                 if (cvLp != null) {
-                    if (cv.width > maxCenterW + (2 * dp).toInt()) {
+                    val isWeightedLinear = cvLp is LinearLayout.LayoutParams && cvLp.weight > 0f
+                    val overflows = cv.width > maxCenterW + (2 * dp).toInt() ||
+                        cv.measuredWidth > maxCenterW + (2 * dp).toInt() ||
+                        cvLp.width == ViewGroup.LayoutParams.MATCH_PARENT
+                    if (overflows && !isWeightedLinear) {
                         if (cvLp.width != maxCenterW) {
                             cvLp.width = maxCenterW
                             cv.layoutParams = cvLp
                         }
-                    } else if (cvLp.width > maxCenterW) {
+                    } else if (!isWeightedLinear && cvLp.width > maxCenterW) {
+                        cvLp.width = maxCenterW
+                        cv.layoutParams = cvLp
+                    } else if (!isWeightedLinear && cvLp.width > 0 && cv.width <= maxCenterW && totalVisibleTextLength(cv) <= 6) {
                         cvLp.width = ViewGroup.LayoutParams.WRAP_CONTENT
                         cv.layoutParams = cvLp
                     }
+                }
+
+                val wantShiftX = if (isCenteredHoriz && symMaxW < (128f * dp).toInt()) {
+                    (((safeLeft + safeRight) * 0.5f) - (rowW * 0.5f)).coerceIn(-28f * dp, 28f * dp)
+                } else {
+                    0f
+                }
+                if (kotlin.math.abs(cv.translationX - wantShiftX) > 0.5f) {
+                    cv.translationX = wantShiftX
                 }
             }
         }
 
         private fun centerActionBarCapsuleIcon(container: View, circlePx: Int, hasText: Boolean, dp: Float) {
+            val iconPx = (21f * dp * cachedUiScaleFactor.coerceIn(0.90f, 1.12f))
+                .toInt()
+                .coerceIn((19f * dp).toInt(), (circlePx - (14f * dp).toInt()).coerceAtLeast((19f * dp).toInt()))
+
+            fun sanitizeIconView(v: View, depth: Int, centeredSingleIcon: Boolean) {
+                if (depth > 4 || v.visibility != View.VISIBLE) return
+                if (v is ImageView) {
+                    if (v.getTag(TAG_KEY_ORIG_PADDING) == null) {
+                        v.setTag(
+                            TAG_KEY_ORIG_PADDING,
+                            intArrayOf(v.paddingLeft, v.paddingTop, v.paddingRight, v.paddingBottom)
+                        )
+                        modifiedViews.add(v)
+                    }
+
+                    if (v.paddingLeft != 0 || v.paddingTop != 0 || v.paddingRight != 0 || v.paddingBottom != 0) {
+                        v.setPadding(0, 0, 0, 0)
+                    }
+                    if (v.minimumWidth > iconPx) v.minimumWidth = 0
+                    if (v.minimumHeight > iconPx) v.minimumHeight = 0
+
+                    val ivLp = v.layoutParams
+                    if (ivLp != null) {
+                        if (v.getTag(TAG_KEY_ORIG_SIZE) == null) {
+                            val mlp = ivLp as? ViewGroup.MarginLayoutParams
+                            v.setTag(
+                                TAG_KEY_ORIG_SIZE,
+                                intArrayOf(ivLp.width, ivLp.height, mlp?.leftMargin ?: 0, mlp?.rightMargin ?: 0)
+                            )
+                            modifiedViews.add(v)
+                        }
+                        var lpChanged = false
+                        if (ivLp.width != iconPx || ivLp.height != iconPx) {
+                            ivLp.width = iconPx
+                            ivLp.height = iconPx
+                            lpChanged = true
+                        }
+                        if (ivLp is ViewGroup.MarginLayoutParams) {
+                            val wantL = 0
+                            val wantR = if (centeredSingleIcon) 0 else (3f * dp).toInt()
+                            if (ivLp.leftMargin != wantL || ivLp.rightMargin != wantR || ivLp.topMargin != 0 || ivLp.bottomMargin != 0) {
+                                ivLp.leftMargin = wantL
+                                ivLp.rightMargin = wantR
+                                ivLp.topMargin = 0
+                                ivLp.bottomMargin = 0
+                                lpChanged = true
+                            }
+                        }
+                        if (centeredSingleIcon) {
+                            if (ivLp is LinearLayout.LayoutParams && ivLp.gravity != Gravity.CENTER) {
+                                ivLp.gravity = Gravity.CENTER
+                                lpChanged = true
+                            } else if (ivLp is FrameLayout.LayoutParams && ivLp.gravity != Gravity.CENTER) {
+                                ivLp.gravity = Gravity.CENTER
+                                lpChanged = true
+                            } else if (ivLp is RelativeLayout.LayoutParams &&
+                                ivLp.getRule(RelativeLayout.CENTER_IN_PARENT) == 0
+                            ) {
+                                ivLp.addRule(RelativeLayout.CENTER_IN_PARENT, RelativeLayout.TRUE)
+                                lpChanged = true
+                            }
+                        } else {
+                            if (ivLp is LinearLayout.LayoutParams && ivLp.gravity != Gravity.CENTER_VERTICAL) {
+                                ivLp.gravity = Gravity.CENTER_VERTICAL
+                                lpChanged = true
+                            } else if (ivLp is FrameLayout.LayoutParams && ivLp.gravity != (Gravity.START or Gravity.CENTER_VERTICAL)) {
+                                ivLp.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                                lpChanged = true
+                            }
+                        }
+                        if (lpChanged) {
+                            v.layoutParams = ivLp
+                        }
+                    }
+                    if (v.scaleType != ImageView.ScaleType.FIT_CENTER) {
+                        v.scaleType = ImageView.ScaleType.FIT_CENTER
+                    }
+                    return
+                }
+                if (v is ViewGroup) {
+                    if (centeredSingleIcon) {
+                        if (v is LinearLayout) v.gravity = Gravity.CENTER
+                        if (v.getTag(TAG_KEY_ORIG_PADDING) == null) {
+                            v.setTag(
+                                TAG_KEY_ORIG_PADDING,
+                                intArrayOf(v.paddingLeft, v.paddingTop, v.paddingRight, v.paddingBottom)
+                            )
+                            modifiedViews.add(v)
+                        }
+                        if (v.paddingLeft != 0 || v.paddingRight != 0) {
+                            v.setPadding(0, v.paddingTop, 0, v.paddingBottom)
+                        }
+                    }
+                    for (i in 0 until v.childCount) {
+                        sanitizeIconView(v.getChildAt(i) ?: continue, depth + 1, centeredSingleIcon)
+                    }
+                }
+            }
+
             if (container.minimumWidth < circlePx) container.minimumWidth = circlePx
             val clp = container.layoutParams
             if (!hasText) {
                 if (clp != null && clp.width != circlePx) {
+                    if (container.getTag(TAG_KEY_ORIG_SIZE) == null) {
+                        val mlp = clp as? ViewGroup.MarginLayoutParams
+                        container.setTag(
+                            TAG_KEY_ORIG_SIZE,
+                            intArrayOf(clp.width, clp.height, mlp?.leftMargin ?: 0, mlp?.rightMargin ?: 0)
+                        )
+                        modifiedViews.add(container)
+                    }
                     clp.width = circlePx
                     container.layoutParams = clp
                 }
@@ -5671,48 +6107,13 @@ class GlobalBgFeature : BaseDxFeature() {
                 if (container.paddingLeft != 0 || container.paddingRight != 0) {
                     container.setPadding(0, origPad[1], 0, origPad[3])
                 }
-
-                fun centerInnerIv(v: View, depth: Int) {
-                    if (depth > 4 || v.visibility != View.VISIBLE) return
-                    if (v is ImageView) {
-                        val ivOrig = (v.getTag(TAG_KEY_ORIG_PADDING) as? IntArray) ?: intArrayOf(
-                            v.paddingLeft, v.paddingTop, v.paddingRight, v.paddingBottom
-                        ).also {
-                            v.setTag(TAG_KEY_ORIG_PADDING, it)
-                            modifiedViews.add(v)
-                        }
-                        val eqH = (ivOrig[0] + ivOrig[2]) / 2
-                        val eqV = (ivOrig[1] + ivOrig[3]) / 2
-                        if (v.paddingLeft != eqH || v.paddingRight != eqH || v.paddingTop != eqV || v.paddingBottom != eqV) {
-                            v.setPadding(eqH, eqV, eqH, eqV)
-                        }
-                        val ivLp = v.layoutParams
-                        if (ivLp is ViewGroup.MarginLayoutParams && (ivLp.leftMargin != 0 || ivLp.rightMargin != 0)) {
-                            ivLp.leftMargin = 0
-                            ivLp.rightMargin = 0
-                            v.layoutParams = ivLp
-                        }
-                        if (ivLp is LinearLayout.LayoutParams && ivLp.gravity != Gravity.CENTER) {
-                            ivLp.gravity = Gravity.CENTER
-                            v.layoutParams = ivLp
-                        } else if (ivLp is FrameLayout.LayoutParams && ivLp.gravity != Gravity.CENTER) {
-                            ivLp.gravity = Gravity.CENTER
-                            v.layoutParams = ivLp
-                        }
-                        if (v.scaleType != ImageView.ScaleType.CENTER_INSIDE && v.scaleType != ImageView.ScaleType.CENTER) {
-                            v.scaleType = ImageView.ScaleType.CENTER_INSIDE
-                        }
-                        return
-                    }
-                    if (v is ViewGroup) {
-                        if (v is LinearLayout) v.gravity = Gravity.CENTER
-                        for (i in 0 until v.childCount) {
-                            centerInnerIv(v.getChildAt(i) ?: continue, depth + 1)
-                        }
-                    }
-                }
-                centerInnerIv(container, 0)
+                sanitizeIconView(container, 0, centeredSingleIcon = true)
             } else {
+
+                if (clp != null && clp.width > 0 && clp.width <= circlePx + (2 * dp).toInt()) {
+                    clp.width = ViewGroup.LayoutParams.WRAP_CONTENT
+                    container.layoutParams = clp
+                }
                 if (container is LinearLayout) container.gravity = Gravity.CENTER
                 val origPad = (container.getTag(TAG_KEY_ORIG_PADDING) as? IntArray) ?: intArrayOf(
                     container.paddingLeft, container.paddingTop, container.paddingRight, container.paddingBottom
@@ -5720,11 +6121,12 @@ class GlobalBgFeature : BaseDxFeature() {
                     container.setTag(TAG_KEY_ORIG_PADDING, it)
                     modifiedViews.add(container)
                 }
-                val wantL = max(origPad[0], (6f * dp).toInt())
-                val wantR = max(origPad[2], (10f * dp).toInt())
+                val wantL = (10f * dp).toInt()
+                val wantR = (12f * dp).toInt()
                 if (container.paddingLeft != wantL || container.paddingRight != wantR) {
                     container.setPadding(wantL, origPad[1], wantR, origPad[3])
                 }
+                sanitizeIconView(container, 0, centeredSingleIcon = false)
             }
         }
 
@@ -5734,12 +6136,10 @@ class GlobalBgFeature : BaseDxFeature() {
             var primaryScore = -1
             fun findTitle(v: View, depth: Int) {
                 if (depth > 5 || v.visibility != View.VISIBLE) return
-                val isTxt = (v is TextView) || v.javaClass.name.endsWith("NoMeasuredTextView")
+                val cn = v.javaClass.name
+                val isTxt = (v is TextView) || cn.endsWith("NoMeasuredTextView") || cn.contains("Neat7extView") || cn.endsWith("NeatTextView")
                 if (isTxt) {
-                    val txtLen = when (v) {
-                        is TextView -> v.text?.length ?: 0
-                        else -> 1
-                    }
+                    val txtLen = totalVisibleTextLength(v)
                     val score = txtLen * 1000 + max(v.width, v.measuredWidth)
                     if (score > primaryScore) {
                         primaryScore = score
@@ -5755,16 +6155,158 @@ class GlobalBgFeature : BaseDxFeature() {
             }
             findTitle(cv, 0)
             val title = primaryTitle ?: return 0
-            val titleParent = title.parent as? ViewGroup ?: return 0
             var extra = 0
-            for (i in 0 until titleParent.childCount) {
-                val c = titleParent.getChildAt(i) ?: continue
-                if (c === title || c.visibility != View.VISIBLE) continue
-                val cw = max(c.width, c.measuredWidth).coerceAtMost((56f * dp).toInt())
-                val lp = c.layoutParams as? ViewGroup.MarginLayoutParams
-                extra += cw + (lp?.leftMargin ?: 0) + (lp?.rightMargin ?: 0)
+            var curChild: View = title
+            var curParent = title.parent as? ViewGroup
+            var hops = 0
+            while (curParent != null && hops++ < 4) {
+                for (i in 0 until curParent.childCount) {
+                    val c = curParent.getChildAt(i) ?: continue
+                    if (c === curChild || c.visibility != View.VISIBLE) continue
+                    val cw = max(c.width, c.measuredWidth).coerceAtMost((64f * dp).toInt())
+                    val lp = c.layoutParams as? ViewGroup.MarginLayoutParams
+                    extra += cw + (lp?.leftMargin ?: 0) + (lp?.rightMargin ?: 0)
+                }
+                if (curParent === cv) break
+                curChild = curParent
+                curParent = curParent.parent as? ViewGroup
             }
-            return extra.coerceAtMost((72f * dp).toInt())
+            return extra.coerceAtMost((96f * dp).toInt())
+        }
+
+        private fun shiftChatTopOverlaysBelowCapsules(
+            rootLayout: ViewGroup,
+            actionBar: View,
+            bodyContainer: ViewGroup,
+            chatList: ViewGroup?,
+            chatFooter: View?,
+            wantPeek: Boolean,
+            dp: Float
+        ) {
+            if (actionBar.visibility != View.VISIBLE || actionBar.height <= 0) return
+            val abLoc = IntArray(2)
+            actionBar.getLocationInWindow(abLoc)
+            val headerTopWinY = abLoc[1]
+            val headerBottomWinY = headerTopWinY + actionBar.height
+            if (headerBottomWinY <= 0) return
+
+            val clearancePx = (8f * dp)
+            val targetTopWinY = headerBottomWinY + clearancePx
+            val overlapThresholdY = if (wantPeek) headerBottomWinY + (10f * dp) else headerBottomWinY - (1f * dp)
+
+            val chatListAncestors = HashSet<View>(8)
+            var anc: android.view.ViewParent? = chatList?.parent
+            var ahops = 0
+            while (anc is View && ahops++ < 10) {
+                chatListAncestors.add(anc)
+                if (anc === rootLayout) break
+                anc = anc.parent
+            }
+
+            val tmpLoc = IntArray(2)
+
+            fun hasKnownChatTopOverlaySignal(v: View): Boolean {
+                val cn = v.javaClass.name
+                if (cn.contains("Unread", ignoreCase = true) ||
+                    cn.contains("NewMsg", ignoreCase = true) ||
+                    cn.contains("Jump", ignoreCase = true) ||
+                    cn.contains("TipsBar", ignoreCase = true) ||
+                    cn.contains("TopBanner", ignoreCase = true) ||
+                    cn.contains("TopMsg", ignoreCase = true) ||
+                    cn.contains("TalkRoom", ignoreCase = true) ||
+                    cn.contains("MultiTalk", ignoreCase = true) ||
+                    cn.contains("GroupTodo", ignoreCase = true) ||
+                    cn.contains("ChattingBanner", ignoreCase = true) ||
+                    cn.contains("Notice", ignoreCase = true)
+                ) {
+                    return true
+                }
+                var hit = false
+                fun scanText(node: View, d: Int) {
+                    if (hit || d > 4 || node.visibility != View.VISIBLE) return
+                    if (node is TextView) {
+                        val t = node.text?.toString().orEmpty()
+                        if (t.contains("条新消息") ||
+                            t.contains("新消息") ||
+                            t.contains("有人@我") ||
+                            t.contains("@我") ||
+                            t.contains("语音通话") ||
+                            t.contains("视频通话") ||
+                            t.contains("群通话") ||
+                            t.contains("群公告") ||
+                            t.contains("待办") ||
+                            t.contains("置顶")
+                        ) {
+                            hit = true
+                        }
+                        return
+                    }
+                    if (node is ViewGroup) {
+                        for (i in 0 until node.childCount) {
+                            scanText(node.getChildAt(i) ?: continue, d + 1)
+                        }
+                    }
+                }
+                scanText(v, 0)
+                return hit
+            }
+
+            fun walk(v: View, depth: Int) {
+                if (depth > 8 || v.visibility != View.VISIBLE) return
+                if (v === actionBar || v === chatList || v === chatFooter || v.tag == TAG_BG_LAYER) return
+                val cn = v.javaClass.name
+                if (cn.endsWith("ChatFooter") || cn.endsWith("ChatFooterBottom") ||
+                    cn.endsWith("SmileyPanelImpl") || cn.endsWith("AppPanel")
+                ) {
+                    return
+                }
+                if (v in chatListAncestors) {
+                    if (v is ViewGroup) {
+                        for (i in 0 until v.childCount) {
+                            walk(v.getChildAt(i) ?: continue, depth + 1)
+                        }
+                    }
+                    return
+                }
+
+                val prevShift = (v.getTag(TAG_KEY_CHAT_OVERLAY_SHIFT) as? Float) ?: 0f
+                val h = v.height
+                val w = v.width
+                if (w > 0 && h > 0) {
+                    v.getLocationInWindow(tmpLoc)
+                    val baseTopWinY = tmpLoc[1] - prevShift
+                    val isCompactTopOverlay = h in (16f * dp).toInt()..(136f * dp).toInt() &&
+                        baseTopWinY >= headerTopWinY - (72f * dp) &&
+                        baseTopWinY < overlapThresholdY
+                    val isNamedOverlay = h in (16f * dp).toInt()..(150f * dp).toInt() &&
+                        baseTopWinY >= headerTopWinY - (72f * dp) &&
+                        baseTopWinY < targetTopWinY &&
+                        hasKnownChatTopOverlaySignal(v)
+
+                    if (cachedChatCapsuleChrome && (isCompactTopOverlay || isNamedOverlay)) {
+                        val neededShift = (targetTopWinY - baseTopWinY).coerceIn(0f, 148f * dp)
+                        if (neededShift > 0.5f) {
+                            if (kotlin.math.abs(neededShift - prevShift) > 0.5f) {
+                                v.translationY = (v.translationY - prevShift) + neededShift
+                                v.setTag(TAG_KEY_CHAT_OVERLAY_SHIFT, neededShift)
+                                modifiedViews.add(v)
+                            }
+                            return
+                        }
+                    }
+                    if (prevShift > 0.5f) {
+                        v.translationY = v.translationY - prevShift
+                        v.setTag(TAG_KEY_CHAT_OVERLAY_SHIFT, null)
+                    }
+                }
+                if (v is ViewGroup) {
+                    for (i in 0 until v.childCount) {
+                        walk(v.getChildAt(i) ?: continue, depth + 1)
+                    }
+                }
+            }
+
+            walk(bodyContainer, 0)
         }
 
         private fun syncChatTransparentChromePeek(decor: ViewGroup, chatScope: ViewGroup, dp: Float) {
@@ -5920,6 +6462,11 @@ class GlobalBgFeature : BaseDxFeature() {
                         p = p.parent
                     }
                 }
+                val abOff = actionBar
+                val bcOff = bodyContainer
+                if (abOff != null && bcOff != null) {
+                    shiftChatTopOverlaysBelowCapsules(rootLayout, abOff, bcOff, chatList, chatFooter, wantPeek = false, dp = dp)
+                }
                 return
             }
 
@@ -5942,6 +6489,8 @@ class GlobalBgFeature : BaseDxFeature() {
                     bc.layoutParams = lp
                 }
             }
+
+            shiftChatTopOverlaysBelowCapsules(rootLayout, ab, bc, cl, chatFooter, wantPeek = true, dp = dp)
 
             fun isImeOrDrawerOpenNow(): Boolean {
                 val vr = Rect()
@@ -6047,9 +6596,22 @@ class GlobalBgFeature : BaseDxFeature() {
                         val ccRef = WeakReference(cc)
                         val clRef = WeakReference(cl)
                         val cfRef = WeakReference(cf)
+                        val rlRef = WeakReference(rootLayout)
+                        val abRef = WeakReference(ab)
+                        val bcRef = WeakReference(bc)
                         val decRef = WeakReference(decor)
                         target.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
                             if (inExpand) return@addOnLayoutChangeListener
+                            val rl = rlRef.get()
+                            val aBar = abRef.get()
+                            val bCont = bcRef.get()
+                            if (rl != null && aBar != null && bCont != null) {
+                                shiftChatTopOverlaysBelowCapsules(
+                                    rl, aBar, bCont, clRef.get(), cfRef.get(),
+                                    wantPeek = cachedChatCapsuleChrome && cachedChatChromePeek,
+                                    dp = dp
+                                )
+                            }
                             if (!cachedChatCapsuleChrome || !cachedChatChromePeek) return@addOnLayoutChangeListener
                             val s = slRef.get() ?: return@addOnLayoutChangeListener
                             val c = ccRef.get() ?: return@addOnLayoutChangeListener
@@ -6155,9 +6717,21 @@ class GlobalBgFeature : BaseDxFeature() {
                 }
                 return
             }
-            if (node.javaClass.name.endsWith("NoMeasuredTextView")) {
+            if (node.javaClass.name.endsWith("NoMeasuredTextView") ||
+                node.javaClass.name.contains("MMNeat7extView") ||
+                node.javaClass.name.endsWith("NeatTextView")
+            ) {
                 try {
                     node.javaClass.getMethod("setMaxWidth", Int::class.javaPrimitiveType).invoke(node, maxTextPx)
+                } catch (_: Throwable) {
+                }
+                try {
+                    node.javaClass.getMethod("setMaxLines", Int::class.javaPrimitiveType).invoke(node, 1)
+                } catch (_: Throwable) {
+                }
+                try {
+                    node.javaClass.getMethod("setEllipsize", android.text.TextUtils.TruncateAt::class.java)
+                        .invoke(node, android.text.TextUtils.TruncateAt.END)
                 } catch (_: Throwable) {
                 }
                 return
@@ -6505,6 +7079,7 @@ class GlobalBgFeature : BaseDxFeature() {
                 (cachedGlobalCardRadiusDp shl 20) xor
                 (cachedGlobalAvatarRadiusPct shl 25) xor
                 (cachedChatCapsuleOpacityPct shl 17) xor
+                (((cachedUiScaleFactor * 100f).toInt()) shl 7) xor
                 (if (cachedChatCapsuleChrome) 2 else 0) xor
                 (if (cachedChatChromePeek) 4 else 0) xor
                 (if (cachedPinnedStarEnabled) 1 else 0)
@@ -6565,8 +7140,12 @@ class GlobalBgFeature : BaseDxFeature() {
                     val hasLeakedShortcutChild = child is LinearLayout &&
                         child.findViewWithTag<View>(TAG_CONTACTS_SHORTCUT_BAR) != null &&
                         hasVisibleNativeShortcutChild(child)
+                    val hasNestedDoubleCard = child.background is MaterialListCardDrawable &&
+                        (child as? ViewGroup)?.let { vg ->
+                            (0 until vg.childCount).any { vg.getChildAt(it)?.background is MaterialListCardDrawable }
+                        } == true
                     val rowSig = computeFastRowFingerprint(child, themeSig, i)
-                    if (hasLeakedShortcutChild || child.getTag(TAG_KEY_ROW_STYLE_SIG) != rowSig) {
+                    if (hasLeakedShortcutChild || hasNestedDoubleCard || child.getTag(TAG_KEY_ROW_STYLE_SIG) != rowSig) {
                         styleContactsM3Row(child, scheme, isNight, dp)
                         child.setTag(TAG_KEY_ROW_STYLE_SIG, computeFastRowFingerprint(child, themeSig, i))
                     }
@@ -6702,6 +7281,19 @@ class GlobalBgFeature : BaseDxFeature() {
             }
         }
 
+        private fun stripNestedMaterialCards(v: View, depth: Int = 0) {
+            if (depth > 4) return
+            if (depth > 0) {
+                restoreMaterialCardIfNeeded(v)
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    val c = v.getChildAt(i) ?: continue
+                    stripNestedMaterialCards(c, depth + 1)
+                }
+            }
+        }
+
         private fun styleContactsM3Row(row: View, scheme: MaterialMonetScheme, isNight: Boolean, dp: Float) {
             if (row.visibility != View.VISIBLE || row.height <= 0) return
             val h = row.height
@@ -6709,31 +7301,41 @@ class GlobalBgFeature : BaseDxFeature() {
 
             if (row is LinearLayout && isContactsShortcutHeader(row)) {
                 restoreMaterialCardIfNeeded(row)
+                stripNestedMaterialCards(row)
                 setSentinelBg(row, Color.TRANSPARENT)
                 transformContactsShortcutHeader(row, scheme, dp)
                 return
             }
 
-            if (row is ViewGroup && row.childCount == 2 && h in (75 * dp).toInt()..(130 * dp).toInt()) {
+            if (row is ViewGroup && row.childCount == 2) {
                 val c0 = row.getChildAt(0)
                 val c1 = row.getChildAt(1)
-                if (c0 != null && c1 != null && c0.height in 1..(44 * dp).toInt() && !hasChildImageView(c0) && c1.height >= (42 * dp).toInt()) {
+                val c0IsHeader = c0 != null && !hasChildImageView(c0) &&
+                    (c0.visibility != View.VISIBLE || c0.height in 0..(48 * dp).toInt())
+                val c1IsContact = c1 != null && c1.visibility == View.VISIBLE &&
+                    c1.height in (40 * dp).toInt()..(115 * dp).toInt() && hasChildImageView(c1)
+                if (c0IsHeader && c1IsContact) {
                     restoreMaterialCardIfNeeded(row)
                     setSentinelBg(row, Color.TRANSPARENT)
-                    clearRowSubtree(c0, isNight, dp, depth = 0)
-                    if (w > 0) {
-                        val origPad = (c0.getTag(TAG_KEY_ORIG_PADDING) as? IntArray) ?: intArrayOf(
-                            c0.paddingLeft, c0.paddingTop, c0.paddingRight, c0.paddingBottom
-                        ).also {
-                            c0.setTag(TAG_KEY_ORIG_PADDING, it)
-                            modifiedViews.add(c0)
+                    restoreMaterialCardIfNeeded(c0!!)
+                    stripNestedMaterialCards(c0)
+                    if (c0.visibility == View.VISIBLE && c0.height > 0) {
+                        clearRowSubtree(c0, isNight, dp, depth = 0)
+                        if (w > 0) {
+                            val origPad = (c0.getTag(TAG_KEY_ORIG_PADDING) as? IntArray) ?: intArrayOf(
+                                c0.paddingLeft, c0.paddingTop, c0.paddingRight, c0.paddingBottom
+                            ).also {
+                                c0.setTag(TAG_KEY_ORIG_PADDING, it)
+                                modifiedViews.add(c0)
+                            }
+                            val wantL = origPad[0] + (w * 0.032f).toInt()
+                            if (c0.paddingLeft != wantL) {
+                                c0.setPadding(wantL, origPad[1], origPad[2], origPad[3])
+                            }
                         }
-                        val wantL = origPad[0] + (w * 0.032f).toInt()
-                        if (c0.paddingLeft != wantL) {
-                            c0.setPadding(wantL, origPad[1], origPad[2], origPad[3])
-                        }
+                        recolorHeaderAccentText(c0, scheme.primary, bold = true)
                     }
-                    recolorHeaderAccentText(c0, scheme.primary, bold = true)
+                    stripNestedMaterialCards(c1!!)
                     applyMaterialListCard(c1, scheme, isNight, dp, extraLeftPct = 0.022f, extraRightPct = 0.045f, padYDp = 3f, radiusDp = cachedGlobalCardRadiusDp.toFloat(), clipAvatars = true)
                     return
                 }
@@ -6741,17 +7343,20 @@ class GlobalBgFeature : BaseDxFeature() {
 
             if (h in 1 until (42 * dp).toInt() && !hasChildImageView(row)) {
                 restoreMaterialCardIfNeeded(row)
+                stripNestedMaterialCards(row)
                 clearRowSubtree(row, isNight, dp, depth = 0)
                 recolorHeaderAccentText(row, scheme.primary, bold = true)
                 return
             }
 
             if (h in (42 * dp).toInt()..(115 * dp).toInt() && hasChildImageView(row)) {
+                stripNestedMaterialCards(row)
                 applyMaterialListCard(row, scheme, isNight, dp, extraLeftPct = 0.022f, extraRightPct = 0.045f, padYDp = 3f, radiusDp = cachedGlobalCardRadiusDp.toFloat(), clipAvatars = true)
                 return
             }
 
             restoreMaterialCardIfNeeded(row)
+            stripNestedMaterialCards(row)
             clearRowSubtree(row, isNight, dp, depth = 0)
         }
 
@@ -7147,16 +7752,20 @@ class GlobalBgFeature : BaseDxFeature() {
             clipAvatars: Boolean = false,
             clipRightAvatar: Boolean = false
         ) {
+            stripNestedMaterialCards(row)
+            val uiScale = cachedUiScaleFactor.coerceIn(0.82f, 1.20f)
+            val effRadiusDp = (radiusDp * uiScale).coerceIn(0f, 36f)
+            val effPadYDp = (padYDp * uiScale).coerceIn(1.5f, 8f)
             val sideMarginRatio = (cachedChatCardMarginXPct.coerceIn(0, 18) / 100f).coerceIn(0f, 0.14f)
             val cur = row.background
             if (cur is MaterialListCardDrawable) {
-                if (cur.updateColor(scheme.cardSurface, radiusDp, sideMarginRatio)) row.invalidate()
+                if (cur.updateColor(scheme.cardSurface, effRadiusDp, sideMarginRatio)) row.invalidate()
             } else {
                 if (row.getTag(TAG_KEY_ORIG_BG) == null) {
                     row.setTag(TAG_KEY_ORIG_BG, cur ?: NullBgSentinel)
                     modifiedViews.add(row)
                 }
-                row.background = MaterialListCardDrawable(scheme.cardSurface, dp, sideMarginRatio, padYDp, radiusDp)
+                row.background = MaterialListCardDrawable(scheme.cardSurface, dp, sideMarginRatio, effPadYDp, effRadiusDp)
             }
             val origPad = (row.getTag(TAG_KEY_ORIG_PADDING) as? IntArray) ?: intArrayOf(
                 row.paddingLeft, row.paddingTop, row.paddingRight, row.paddingBottom
@@ -7168,8 +7777,9 @@ class GlobalBgFeature : BaseDxFeature() {
             if (rowW > 0) {
 
                 val cardInsetPx = (rowW * sideMarginRatio).toInt()
-                val minInsetL = cardInsetPx + (14f * dp).toInt()
-                val minInsetR = cardInsetPx + (14f * dp).toInt()
+                val insetPadPx = (14f * dp * uiScale).toInt().coerceIn((10f * dp).toInt(), (20f * dp).toInt())
+                val minInsetL = cardInsetPx + insetPadPx
+                val minInsetR = cardInsetPx + insetPadPx
                 val wantL = max(origPad[0] + max(cardInsetPx, (rowW * extraLeftPct).toInt()), minInsetL)
                 val wantR = max(origPad[2] + max(cardInsetPx, (rowW * extraRightPct).toInt()), minInsetR)
                 if (row.paddingLeft != wantL || row.paddingRight != wantR) {
@@ -7455,10 +8065,11 @@ class GlobalBgFeature : BaseDxFeature() {
                 modifiedViews.add(row)
             }
             val rowW = row.width
+            val uiScale = cachedUiScaleFactor.coerceIn(0.82f, 1.20f)
             val marginRatio = marginXPct / 100f
             val extraL = if (rowW > 0) (rowW * marginRatio * 0.80f).toInt() else 0
             val extraR = if (rowW > 0) (rowW * marginRatio * 0.73f).toInt() else 0
-            val extraV = if (rowW > 0) (rowW * (0.003f + gapYPct * 0.0017f)).toInt() else 0
+            val extraV = if (rowW > 0) (rowW * (0.003f + gapYPct * 0.0017f) * uiScale).toInt().coerceAtMost((16f * dp).toInt()) else 0
             val wantL = origPad[0] + extraL
             val wantT = origPad[1] + extraV
             val wantR = origPad[2] + extraR
@@ -7977,11 +8588,10 @@ class GlobalBgFeature : BaseDxFeature() {
             }
 
             val bgName = bg.javaClass.name
-            if (bgName == "com.tencent.kinda.framework.widget.base.MMKViewBackgroundBorderDrawable") {
-                return isNeutralKindaBorderDrawable(bg, allowComplex)
-            }
-            if (bgName == "com.tencent.kinda.framework.widget.base.MMKButton\$BackgroundColorDrawable") {
-                return isNeutralKindaBtnDrawable(bg)
+            if (bgName == "com.tencent.kinda.framework.widget.base.MMKViewBackgroundBorderDrawable" ||
+                bgName == "com.tencent.kinda.framework.widget.base.MMKButton\$BackgroundColorDrawable"
+            ) {
+                return false
             }
 
             return false
@@ -8719,6 +9329,7 @@ class GlobalBgFeature : BaseDxFeature() {
                 }
                 val hosts = synchronized(extraBgHosts) { extraBgHosts.toList() }
                 for (h in hosts) {
+                    if (decor != null && h.rootView !== decor) continue
                     for (i in h.childCount - 1 downTo 0) {
                         val c = h.getChildAt(i)
                         if (c is GlobalBgCanvasView && c.tag == TAG_BG_LAYER) {
@@ -8728,10 +9339,29 @@ class GlobalBgFeature : BaseDxFeature() {
                 }
                 val views = synchronized(modifiedViews) { modifiedViews.toList() }
                 for (v in views) {
+                    if (decor != null && v.rootView !== decor) continue
                     val origVis = v.getTag(TAG_KEY_ORIG_VIS) as? Int
                     if (origVis != null) {
                         v.visibility = origVis
                         v.setTag(TAG_KEY_ORIG_VIS, null)
+                    }
+                    val appliedOverlayShift = v.getTag(TAG_KEY_CHAT_OVERLAY_SHIFT) as? Float
+                    if (appliedOverlayShift != null) {
+                        v.translationY = v.translationY - appliedOverlayShift
+                        v.setTag(TAG_KEY_CHAT_OVERLAY_SHIFT, null)
+                    }
+                    val origSize = v.getTag(TAG_KEY_ORIG_SIZE) as? IntArray
+                    if (origSize != null && origSize.size == 4) {
+                        v.layoutParams?.let { lp ->
+                            lp.width = origSize[0]
+                            lp.height = origSize[1]
+                            if (lp is ViewGroup.MarginLayoutParams) {
+                                lp.leftMargin = origSize[2]
+                                lp.rightMargin = origSize[3]
+                            }
+                            v.layoutParams = lp
+                        }
+                        v.setTag(TAG_KEY_ORIG_SIZE, null)
                     }
                     val origTopMargin = v.getTag(TAG_KEY_ORIG_TOP_MARGIN) as? Int
                     if (origTopMargin != null) {
@@ -9238,8 +9868,22 @@ class GlobalBgFeature : BaseDxFeature() {
             id = "global_bg.lifecycle",
             priority = com.example.dx.infra.DxActivityLifecycleHub.PRIORITY_BACKDROP
         ) { act, _ ->
-            if (ctx.config.isFeatureEnabled(key) && !isSecurePayCodeActivity(act) && shouldApplyToActivity(act)) {
-                ensurePreFrameBackdrop(act, ctx.config)
+            if (ctx.config.isFeatureEnabled(key)) {
+                val isSecurePay = isSecurePayCodeActivity(act)
+                if (isSecurePay) {
+                    securePayWindowActive = true
+                    ensureSolidOpaqueWalletBackdrop(act)
+                    act.window?.decorView?.post {
+                        try {
+                            if (!act.isFinishing && !act.isDestroyed) {
+                                ensureSolidOpaqueWalletBackdrop(act)
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }
+                } else if (shouldApplyToActivity(act)) {
+                    ensurePreFrameBackdrop(act, ctx.config)
+                }
             }
         }
 
@@ -9249,6 +9893,9 @@ class GlobalBgFeature : BaseDxFeature() {
         ) { actBefore ->
             if (ctx.config.isFeatureEnabled(key)) {
                 securePayWindowActive = isSecurePayCodeActivity(actBefore)
+                if (securePayWindowActive) {
+                    ensureSolidOpaqueWalletBackdrop(actBefore)
+                }
             }
         }
 
@@ -9268,15 +9915,25 @@ class GlobalBgFeature : BaseDxFeature() {
                 val isSecurePay = isSecurePayCodeActivity(act)
                 securePayWindowActive = isSecurePay
                 if (isSecurePay) {
+                    ensureSolidOpaqueWalletBackdrop(act)
                     act.window?.decorView?.post {
                         try {
-                            if (!act.isFinishing && !act.isDestroyed) revertActivity(act)
+                            if (!act.isFinishing && !act.isDestroyed) {
+                                revertActivity(act)
+                                ensureSolidOpaqueWalletBackdrop(act)
+                            }
                         } catch (_: Throwable) {
                         }
                     }
-                    if (act.javaClass.name.contains("WalletLqt", ignoreCase = true) ||
-                        act.javaClass.name.endsWith("UIPageFragmentActivity")
-                    ) {
+                    act.window?.decorView?.postDelayed({
+                        try {
+                            if (!act.isFinishing && !act.isDestroyed) {
+                                ensureSolidOpaqueWalletBackdrop(act)
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }, 150L)
+                    if (isWalletOrPayActivity(act)) {
                         act.window?.decorView?.postDelayed({
                             try {
                                 if (!act.isFinishing && !act.isDestroyed) {
@@ -9297,6 +9954,7 @@ class GlobalBgFeature : BaseDxFeature() {
                             if (isSecurePayCodeActivity(act)) {
                                 securePayWindowActive = true
                                 revertActivity(act)
+                                ensureSolidOpaqueWalletBackdrop(act)
                             } else {
                                 applyToActivity(act, ctx.config)
                             }
@@ -9816,78 +10474,6 @@ class GlobalBgFeature : BaseDxFeature() {
 
         } catch (t: Throwable) {
             DxLog.d(TAG, "TestTimeForChatting.setVisibility hook skipped: ${t.message}")
-        }
-
-        try {
-            val borderCls = Class.forName(
-                "com.tencent.kinda.framework.widget.base.MMKViewBackgroundBorderDrawable",
-                false,
-                ctx.classLoader
-            )
-            val setBgColor = borderCls.getDeclaredMethod("setBackgroundColor", Int::class.javaPrimitiveType)
-            ctx.hooker.hook(key, "dx.global-bg.kinda-border-bg", setBgColor) { chain ->
-                if (ctx.config.isFeatureEnabled(key) && !securePayWindowActive) {
-                    val c = (chain.args.getOrNull(0) as? Number)?.toInt() ?: 0
-                    if (isNeutralColor(c)) {
-                        return@hook chain.proceed(arrayOf<Any?>(Color.TRANSPARENT))
-                    }
-                }
-                chain.proceed()
-            }
-            hooks++
-
-            val setInset = borderCls.getDeclaredMethod("setInsetDrawable", Drawable::class.java)
-            ctx.hooker.hook(key, "dx.global-bg.kinda-border-inset", setInset) { chain ->
-                if (ctx.config.isFeatureEnabled(key) && !securePayWindowActive) {
-                    val d = chain.args.getOrNull(0) as? Drawable
-                    if (d != null && isNeutralDrawable(d, allowComplex = true)) {
-                        return@hook chain.proceed(arrayOf<Any?>(null))
-                    }
-                }
-                chain.proceed()
-            }
-            hooks++
-        } catch (t: Throwable) {
-            DxLog.w(TAG, "Kinda border drawable hooks skipped: ${t.message}")
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            try {
-                val renderModeCls = Class.forName("io.flutter.embedding.android.RenderMode", false, ctx.classLoader)
-                val transModeCls = Class.forName("io.flutter.embedding.android.TransparencyMode", false, ctx.classLoader)
-                val textureMode = renderModeCls.getField("texture").get(null)
-                val transparentMode = transModeCls.getField("transparent").get(null)
-
-                for ((tagSuffix, clsName) in listOf(
-                    "ui" to "com.tencent.liteapp.ui.WxaLiteAppBaseUI",
-                    "frag" to "com.tencent.liteapp.ui.WxaLiteAppBaseFragment"
-                )) {
-                    try {
-                        val liteCls = Class.forName(clsName, false, ctx.classLoader)
-                        val mRender = liteCls.getDeclaredMethod("getRenderMode")
-                        ctx.hooker.hook(key, "dx.global-bg.liteapp-render-$tagSuffix", mRender) { chain ->
-                            if (ctx.config.isFeatureEnabled(key) && textureMode != null) {
-                                return@hook textureMode
-                            }
-                            chain.proceed()
-                        }
-                        hooks++
-
-                        val mTrans = liteCls.getDeclaredMethod("getTransparencyMode")
-                        ctx.hooker.hook(key, "dx.global-bg.liteapp-trans-$tagSuffix", mTrans) { chain ->
-                            if (ctx.config.isFeatureEnabled(key) && transparentMode != null) {
-                                return@hook transparentMode
-                            }
-                            chain.proceed()
-                        }
-                        hooks++
-                    } catch (t: Throwable) {
-                        DxLog.w(TAG, "LiteApp hook($clsName) skipped: ${t.message}")
-                    }
-                }
-            } catch (t: Throwable) {
-                DxLog.w(TAG, "LiteApp render mode hooks skipped: ${t.message}")
-            }
         }
 
         try {

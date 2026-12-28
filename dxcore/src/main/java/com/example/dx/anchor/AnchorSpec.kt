@@ -55,11 +55,6 @@ data class TagIndex(
     val nativeBacked: Boolean = false
 ) {
     fun candidatesFor(tag: String): List<String> {
-        catch (_: Throwable) {
-                null
-            }
-            if (arr != null && arr.isNotEmpty()) return arr.asList()
-        }
         return tags[tag].orEmpty()
     }
 

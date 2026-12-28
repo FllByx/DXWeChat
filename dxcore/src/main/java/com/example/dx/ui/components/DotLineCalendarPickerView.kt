@@ -9,6 +9,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewConfiguration
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.dx.feature.personal.ChineseLunarCalendar
@@ -105,17 +106,10 @@ class DotLineCalendarPickerView(
     }
 
     private fun shiftMonth(delta: Int) {
-        var m = viewMonth + delta
-        var y = viewYear
-        if (m < 1) {
-            m = 12
-            y = (y - 1).coerceAtLeast(1900)
-        } else if (m > 12) {
-            m = 1
-            y = (y + 1).coerceAtMost(2100)
-        }
-        viewYear = y
-        viewMonth = m
+        val monthIndex = (viewYear * 12 + viewMonth - 1 + delta)
+            .coerceIn(1900 * 12, 2100 * 12 + 11)
+        viewYear = monthIndex / 12
+        viewMonth = monthIndex % 12 + 1
         refreshHeader()
         gridView.requestLayout()
         gridView.invalidate()
@@ -143,6 +137,10 @@ class DotLineCalendarPickerView(
         private val headerH = 26f * dp
         private val rowH = 38f * dp
         private val cellRect = RectF()
+        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+        private var tapCandidate = false
+        private var downX = 0f
+        private var downY = 0f
 
         private val wkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textAlign = Paint.Align.CENTER
@@ -175,7 +173,7 @@ class DotLineCalendarPickerView(
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val w = MeasureSpec.getSize(widthMeasureSpec)
             val h = (headerH + rowCountForCurrentMonth() * rowH + 6f * dp).toInt()
-            setMeasuredDimension(w, h)
+            setMeasuredDimension(resolveSize(w, widthMeasureSpec), resolveSize(h, heightMeasureSpec))
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -242,10 +240,35 @@ class DotLineCalendarPickerView(
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
-            if (event.action == MotionEvent.ACTION_UP && width > 0 && event.y >= headerH) {
+            val inside = width > 0 && event.x >= 0f && event.x < width &&
+                event.y >= headerH && event.y < minOf(height.toFloat(), headerH + rowCountForCurrentMonth() * rowH)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    tapCandidate = inside
+                    downX = event.x
+                    downY = event.y
+                    return tapCandidate
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!inside || kotlin.math.abs(event.x - downX) > touchSlop ||
+                        kotlin.math.abs(event.y - downY) > touchSlop) tapCandidate = false
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+                    tapCandidate = false
+                    return true
+                }
+            }
+            if (event.actionMasked == MotionEvent.ACTION_UP) {
+                val isTap = tapCandidate && inside &&
+                    kotlin.math.abs(event.x - downX) <= touchSlop &&
+                    kotlin.math.abs(event.y - downY) <= touchSlop
+                tapCandidate = false
+                if (!isTap) return true
                 val colW = width / 7f
-                val col = (event.x / colW).toInt().coerceIn(0, 6)
-                val row = ((event.y - headerH) / rowH).toInt().coerceAtLeast(0)
+                val col = (event.x / colW).toInt()
+                val row = ((event.y - headerH) / rowH).toInt()
+                if (col !in 0..6 || row < 0) return true
                 val cellIdx = row * 7 + col
                 val firstEd = ChineseLunarCalendar.solarToEpochDay(viewYear, viewMonth, 1)
                 val startOffset = PersonalDataStore.dayOfWeekMon1Sun7(firstEd) - 1
@@ -254,10 +277,16 @@ class DotLineCalendarPickerView(
                 if (dayNum in 1..maxDays) {
                     selectedEpochDay = firstEd + (dayNum - 1)
                     invalidate()
+                    performClick()
                     onDateSelected(selectedEpochDay)
                 }
                 return true
             }
+            return true
+        }
+
+        override fun performClick(): Boolean {
+            super.performClick()
             return true
         }
     }

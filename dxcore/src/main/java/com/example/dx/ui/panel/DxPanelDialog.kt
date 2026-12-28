@@ -67,8 +67,8 @@ import com.example.dx.infra.DxConfig
 import com.example.dx.infra.DxConfigShareCodec
 import com.example.dx.infra.DxConstants
 import com.example.dx.infra.DxFontManager
-
 import com.example.dx.infra.DxLog
+import com.example.dx.infra.DxThemePackEngine
 import com.example.dx.infra.PrivacyBlurEngine
 import com.example.dx.infra.TabPurifyEngine
 import java.io.File
@@ -90,7 +90,21 @@ object DxPanelDialog {
     }
 
     private const val DOTLINE_PHILOSOPHY = "通过简单的卡片，线条布局框架，来实现界面的美化与提高可读性"
-    private const val AUTHOR_NAME = "DX OpenSource"
+    private const val AUTHOR_NAME = "阿詀"
+    private const val COAUTHOR_ANTIGRAVITY = "Antigravity"
+    private const val COAUTHOR_XIAOTENGQUAN = "小藤泉"
+    private const val COAUTHOR_TONG = "恸"
+    private const val ASSET_AUTHOR_AVATAR = "about/author_avatar.png"
+    private const val ASSET_COAUTHOR_AVATAR = "about/coauthor_avatar.png"
+    private const val ASSET_COAUTHOR_XIAOTENGQUAN = "about/coauthor_xiaotengquan.png"
+    private const val ASSET_COAUTHOR_TONG = "about/coauthor_tong.png"
+    private const val ASSET_REWARD_QR = "about/reward_qr.png"
+
+    @Volatile private var cachedAuthorAvatar: Bitmap? = null
+    @Volatile private var cachedCoauthorAvatar: Bitmap? = null
+    @Volatile private var cachedXiaoTengQuanAvatar: Bitmap? = null
+    @Volatile private var cachedTongAvatar: Bitmap? = null
+    @Volatile private var cachedRewardQr: Bitmap? = null
 
     private data class LogExportResult(
         val success: Boolean,
@@ -1872,7 +1886,7 @@ object DxPanelDialog {
             sysMenuCard.addView(makeNavRow(
                 badgeGlyph = DotLineGlyph.INFO,
                 title = "关于",
-                subtitle = "版本信息与开源致谢",
+                subtitle = "作者 $AUTHOR_NAME、共同开发者、开源致谢与赞赏码",
                 statusPill = "v${DxConstants.MODULE_VERSION}",
                 target = Page.ABOUT,
                 compact = true
@@ -2103,16 +2117,90 @@ object DxPanelDialog {
                 compact = true
             ))
             hubCard.addView(MiuiWidgets.makeInsetDivider(activity, palette, dpPx))
-            val fontLbl = if (cfg.getAppFontStyle() == DxConfig.FONT_DEFAULT) "系统" else "自定义"
+            val fontLbl = if (cfg.getAppFontStyle() == DxConfig.FONT_DEFAULT) "系统 ${cfg.getFontScalePct()}%" else "自定义 ${cfg.getFontScalePct()}%"
             hubCard.addView(makeNavRow(
                 badgeGlyph = DotLineGlyph.TAGS,
-                title = "全局字体",
-                subtitle = "系统默认字体与自定义 .ttf / .otf / .ttc 字体导入管理",
+                title = "全局字体与字号",
+                subtitle = "系统/自定义 .ttf 字体导入与全局字体大小缩放（当前 ${cfg.getFontScalePct()}%）",
                 statusPill = fontLbl,
                 target = Page.APPEARANCE_FONT,
                 compact = true
             ))
             contentBox.addView(hubCard)
+
+            contentBox.addView(MiuiWidgets.makeSectionHeader(activity, "DX 底座主题包（.dxtheme 声明式扩展）", palette, dpPx))
+            val themePackCard = MiuiWidgets.makeGroupCard(activity, palette, dpPx).apply {
+                setPadding(dpPx(16), dpPx(12), dpPx(16), dpPx(12))
+            }
+            val activePackId = cfg.getActiveThemePackId().ifBlank { DxThemePackEngine.BUILTIN_DEFAULT_ID }
+            val allPacks = DxThemePackEngine.listAvailablePacks()
+            val activePackName = allPacks.firstOrNull { it.manifest.id == activePackId }?.manifest?.name ?: activePackId
+            themePackCard.addView(TextView(activity).apply {
+                text = "当前主题包：$activePackName（共 ${allPacks.size} 套可用 · 支持放置 .dxtheme 至 dx/themes/）"
+                textSize = 12f
+                setTextColor(palette.textSecondary)
+                setPadding(0, 0, 0, dpPx(8))
+            })
+            val packRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            for (pack in allPacks.take(3)) {
+                val isSel = pack.manifest.id == activePackId
+                packRow.addView(MiuiWidgets.makeChip(
+                    activity, pack.manifest.name, selected = isSel, palette = palette, dpPx = dpPx, solidPrimary = isSel
+                ) {
+                    val applied = DxThemePackEngine.applyThemePack(pack, cfg, activity)
+                    DxFontManager.onFontScaleChanged(cfg.getFontScalePct(), root)
+                    if (cfg.isFeatureEnabled("global_bg")) GlobalBgFeature.refreshAllLiveActivities(cfg)
+                    showSonner(applied.summary, DotLineSonnerHost.Tone.SUCCESS)
+                    renderAll()
+                })
+            }
+            themePackCard.addView(packRow)
+            val packActRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, dpPx(8), 0, 0)
+            }
+            if (allPacks.size > 3) {
+                packActRow.addView(MiuiWidgets.makeChip(activity, "全部主题包(${allPacks.size})", false, palette, dpPx) {
+                    val names = allPacks.map { "${it.manifest.name} · v${it.manifest.version} (${it.manifest.author})" }.toTypedArray()
+                    android.app.AlertDialog.Builder(activity)
+                        .setTitle("选择 DX 主题包")
+                        .setItems(names) { _, which ->
+                            val picked = allPacks[which]
+                            val applied = DxThemePackEngine.applyThemePack(picked, cfg, activity)
+                            DxFontManager.onFontScaleChanged(cfg.getFontScalePct(), root)
+                            if (cfg.isFeatureEnabled("global_bg")) GlobalBgFeature.refreshAllLiveActivities(cfg)
+                            showSonner(applied.summary, DotLineSonnerHost.Tone.SUCCESS)
+                            renderAll()
+                        }
+                        .setNegativeButton("取消", null)
+                        .show()
+                })
+            }
+            packActRow.addView(MiuiWidgets.makeChip(activity, "导出主题 JSON", false, palette, dpPx) {
+                val jsonText = DxThemePackEngine.exportCurrentConfigAsThemeJson(
+                    config = cfg,
+                    id = "my_dotline_theme",
+                    name = "My Dot-Line Theme"
+                )
+                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("DX Theme JSON", jsonText))
+                showSonner("已复制当前 .dxtheme 清单 JSON", DotLineSonnerHost.Tone.SUCCESS)
+            })
+            if (cfg.getActiveThemePackId().isNotEmpty() && cfg.getActiveThemePackId() != DxThemePackEngine.BUILTIN_DEFAULT_ID) {
+                packActRow.addView(MiuiWidgets.makeChip(activity, "恢复默认", false, palette, dpPx) {
+                    val restored = DxThemePackEngine.restoreDefaultDotLineTheme(cfg, activity)
+                    DxFontManager.onFontScaleChanged(cfg.getFontScalePct(), root)
+                    if (cfg.isFeatureEnabled("global_bg")) GlobalBgFeature.refreshAllLiveActivities(cfg)
+                    showSonner(restored.summary, DotLineSonnerHost.Tone.INFO)
+                    renderAll()
+                })
+            }
+            themePackCard.addView(packActRow)
+            contentBox.addView(themePackCard)
 
             contentBox.addView(MiuiWidgets.makeSectionHeader(activity, "快捷操作", palette, dpPx))
             val quickCard = MiuiWidgets.makeGroupCard(activity, palette, dpPx)
@@ -2378,6 +2466,27 @@ object DxPanelDialog {
                 })
             }
             frameCard.addView(avPresetRow)
+            frameCard.addView(MiuiWidgets.makeInsetDivider(activity, palette, dpPx))
+            addLiveDiySlider(cfg, frameCard, "全局界面大小缩放", 80, 125, cfg.getUiScalePct(), "%") {
+                cfg.setUiScalePct(it)
+            }
+            val uiScalePresetRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dpPx(16), 0, dpPx(16), dpPx(10))
+            }
+            val curUiScale = cfg.getUiScalePct()
+            for ((pctVal, sLabel) in listOf(90 to "紧凑 90%", 100 to "标准 100%", 110 to "舒展 110%", 120 to "大号 120%")) {
+                val isSel = kotlin.math.abs(curUiScale - pctVal) <= 2
+                uiScalePresetRow.addView(MiuiWidgets.makeChip(
+                    activity, sLabel, selected = isSel, palette = palette, dpPx = dpPx, solidPrimary = isSel
+                ) {
+                    cfg.setUiScalePct(pctVal)
+                    if (cfg.isFeatureEnabled("global_bg")) GlobalBgFeature.refreshAllLiveActivities(cfg)
+                    renderAll()
+                })
+            }
+            frameCard.addView(uiScalePresetRow)
             contentBox.addView(frameCard)
 
             contentBox.addView(MiuiWidgets.makeSectionHeader(activity, "首页消息卡片布局", palette, dpPx))
@@ -2739,11 +2848,40 @@ object DxPanelDialog {
             })
             fontHeader.addView(TextView(activity).apply {
                 text = "点线 UI · 13:37"
-                textSize = 12.5f
+                textSize = 12.5f * cfg.fontScaleFactor()
                 setTextColor(palette.primary)
+                DxFontManager.markSkipFontScale(this)
                 DxFontManager.resolveTypeface(curFont)?.let { typeface = it }
             })
             fontCard.addView(fontHeader)
+
+            val fontSizeCard = MiuiWidgets.makeGroupCard(activity, palette, dpPx)
+            addLiveDiySlider(cfg, fontSizeCard, "全局字体大小缩放", 80, 130, cfg.getFontScalePct(), "%") { pct ->
+                cfg.setFontScalePct(pct)
+                DxFontManager.onFontScaleChanged(pct, root)
+            }
+            val fontScaleRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dpPx(16), 0, dpPx(16), dpPx(10))
+            }
+            val curFontScale = cfg.getFontScalePct()
+            for ((pctVal, fLabel) in listOf(88 to "精致 88%", 100 to "标准 100%", 112 to "舒适 112%", 124 to "大字 124%")) {
+                val isSel = kotlin.math.abs(curFontScale - pctVal) <= 2
+                fontScaleRow.addView(MiuiWidgets.makeChip(
+                    activity, fLabel, selected = isSel, palette = palette, dpPx = dpPx, solidPrimary = isSel
+                ) {
+                    cfg.setFontScalePct(pctVal)
+                    DxFontManager.onFontScaleChanged(pctVal, root)
+                    if (cfg.isFeatureEnabled("global_bg")) GlobalBgFeature.refreshAllLiveActivities(cfg)
+                    renderAll()
+                })
+            }
+            fontSizeCard.addView(fontScaleRow)
+            contentBox.addView(fontSizeCard)
+            contentBox.addView(View(activity).apply {
+                layoutParams = LinearLayout.LayoutParams(1, dpPx(10))
+            })
 
             val isDefaultSel = curFont == DxConfig.FONT_DEFAULT
             val defaultRow = LinearLayout(activity).apply {
@@ -3142,6 +3280,40 @@ object DxPanelDialog {
                 }
                 chatChromeCard.addView(capPresetRow)
             }
+            chatChromeCard.addView(MiuiWidgets.makeInsetDivider(activity, palette, dpPx))
+            run {
+                val curRpStyle = cfg.getRedPacketCardStyle()
+                val rpBox = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dpPx(16), dpPx(10), dpPx(16), dpPx(10))
+                }
+                rpBox.addView(TextView(activity).apply {
+                    text = "红包与转账卡片样式"
+                    textSize = 14.5f
+                    setTypeface(Typeface.DEFAULT_BOLD)
+                    setTextColor(palette.textPrimary)
+                    setPadding(0, 0, 0, dpPx(8))
+                })
+                val rpRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+                for ((rpKey, rpLabel) in listOf(
+                    DxConfig.RED_PACKET_STYLE_SOLID to "实体不透明（推荐）",
+                    DxConfig.RED_PACKET_STYLE_TRANSPARENT to "半透明透视"
+                )) {
+                    val isSel = curRpStyle == rpKey
+                    rpRow.addView(MiuiWidgets.makeChip(
+                        activity, rpLabel, selected = isSel, palette = palette, dpPx = dpPx, solidPrimary = isSel
+                    ) {
+                        cfg.setRedPacketCardStyle(rpKey)
+                        com.example.dx.feature.bubbleTheme.BubbleThemeFeature.refreshRedPacketCardStyle(
+                            cfg.isRedPacketTransparentEnabled()
+                        )
+                        showSonner("红包与转账样式已设为：$rpLabel", DotLineSonnerHost.Tone.SUCCESS)
+                        renderAll()
+                    })
+                }
+                rpBox.addView(rpRow)
+                chatChromeCard.addView(rpBox)
+            }
             contentBox.addView(chatChromeCard)
 
             contentBox.addView(MiuiWidgets.makeSectionHeader(activity, "聊天交互与动效", palette, dpPx))
@@ -3256,11 +3428,31 @@ object DxPanelDialog {
                     cfg.setVoiceWaveEnabled(enabled)
                 }
             )
+            interactCard.addView(MiuiWidgets.makeInsetDivider(activity, palette, dpPx))
+            addLiveDiySlider(cfg, interactCard, "消息气泡动画速度（越大越快）", 40, 250, cfg.getBubbleAnimSpeedPct(), "%") { pct ->
+                cfg.setBubbleAnimSpeedPct(pct)
+            }
+            val bSpdRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dpPx(16), 0, dpPx(16), dpPx(10))
+            }
+            val curBSpd = cfg.getBubbleAnimSpeedPct()
+            for ((spdVal, spdLbl) in listOf(65 to "柔缓 65%", 100 to "标准 100%", 150 to "迅捷 150%", 200 to "极速 200%")) {
+                val isSel = kotlin.math.abs(curBSpd - spdVal) <= 5
+                bSpdRow.addView(MiuiWidgets.makeChip(
+                    activity, spdLbl, selected = isSel, palette = palette, dpPx = dpPx, solidPrimary = isSel
+                ) {
+                    cfg.setBubbleAnimSpeedPct(spdVal)
+                    renderAll()
+                })
+            }
+            interactCard.addView(bSpdRow)
             contentBox.addView(interactCard)
 
             contentBox.addView(MiuiWidgets.makeSectionHeader(activity, "聊天进出转场动画", palette, dpPx))
             val animCard = MiuiWidgets.makeGroupCard(activity, palette, dpPx).apply {
-                setPadding(dpPx(16), dpPx(14), dpPx(16), dpPx(14))
+                setPadding(dpPx(16), dpPx(14), dpPx(16), dpPx(10))
             }
             val curAnim = cfg.getChatTransitionStyle()
             val animRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
@@ -3279,6 +3471,10 @@ object DxPanelDialog {
                 })
             }
             animCard.addView(animRow)
+            animCard.addView(MiuiWidgets.makeInsetDivider(activity, palette, dpPx))
+            addLiveDiySlider(cfg, animCard, "聊天窗口动画速度（越大越快）", 40, 250, cfg.getChatTransitionSpeedPct(), "%") { pct ->
+                cfg.setChatTransitionSpeedPct(pct)
+            }
             contentBox.addView(animCard)
         }
 
@@ -3421,7 +3617,8 @@ object DxPanelDialog {
                 val curPhotoMode = cfg.getMomentsPhotoLayout()
                 for ((modeKey, label) in listOf(
                     DxConfig.MOMENTS_PHOTO_HORIZONTAL to "横排单行",
-                    DxConfig.MOMENTS_PHOTO_GRID to "九宫格"
+                    DxConfig.MOMENTS_PHOTO_GRID to "九宫格",
+                    DxConfig.MOMENTS_PHOTO_SIDE_BY_SIDE to "左文右图"
                 )) {
                     photoModeRow.addView(
                         MiuiWidgets.makeChip(
@@ -4036,7 +4233,7 @@ object DxPanelDialog {
             if (!isZygisk) {
                 pickupActions.addView(MiuiWidgets.makeChip(activity, "权限设置", selected = false, palette = palette, dpPx = dpPx) {
                     try {
-                        val launch = activity.packageManager.getLaunchIntentForPackage("com.example.dx.opensource")
+                        val launch = activity.packageManager.getLaunchIntentForPackage("io.github.fllbyx.dxwechat")
                         if (launch != null) {
                             activity.startActivity(launch)
                         } else {
@@ -4108,12 +4305,47 @@ object DxPanelDialog {
                     setPadding(0, 0, 0, dpPx(8))
                 })
                 val curOrder = cfg.getMeHubCardOrder()
-                val orderLabels = mapOf(
-                    DxConfig.ME_HUB_CARD_SCHEDULE to "今日课程",
-                    DxConfig.ME_HUB_CARD_PICKUP to "待取快递",
-                    DxConfig.ME_HUB_CARD_ANNIVERSARY to "纪念日",
-                    DxConfig.ME_HUB_CARD_NOTES to "随记便签"
-                )
+                val orderLabels = DxConfig.UNIFIED_ALL_CARDS.toMap()
+                val unifiedActionRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, 0, 0, dpPx(8))
+                }
+                unifiedActionRow.addView(MiuiWidgets.makeChip(activity, "+ 个人空间卡片", true, palette, dpPx, solidPrimary = true) {
+                    val all = DxConfig.UNIFIED_ALL_CARDS
+                    val labels = all.map { (id, nm) -> "$nm（${if (id in DxConfig.MINUS_ONE_DEFAULT_ORDER) "负一屏" else "个人空间"}）" }.toTypedArray()
+                    val checked = BooleanArray(all.size) { i -> cfg.isMeHubCardActive(all[i].first) }
+                    android.app.AlertDialog.Builder(activity)
+                        .setTitle("个人空间卡片自由混排（全 9 张）")
+                        .setMultiChoiceItems(labels, checked) { _, w, c -> checked[w] = c }
+                        .setPositiveButton("应用") { _, _ ->
+                            for (i in all.indices) {
+                                if (checked[i]) cfg.addCardToMeHub(all[i].first) else cfg.removeCardFromMeHub(all[i].first)
+                            }
+                            syncHubLive()
+                            renderAll()
+                        }
+                        .setNegativeButton("取消", null)
+                        .show()
+                })
+                unifiedActionRow.addView(MiuiWidgets.makeChip(activity, "+ 负一屏卡片", false, palette, dpPx) {
+                    val all = DxConfig.UNIFIED_ALL_CARDS
+                    val vis = cfg.getMinusOneVisibleCards().toSet()
+                    val labels = all.map { (id, nm) -> "$nm（${if (id in DxConfig.ME_HUB_DEFAULT_ORDER) "个人空间" else "负一屏"}）" }.toTypedArray()
+                    val checked = BooleanArray(all.size) { i -> all[i].first in vis }
+                    android.app.AlertDialog.Builder(activity)
+                        .setTitle("负一屏卡片自由混排（全 9 张）")
+                        .setMultiChoiceItems(labels, checked) { _, w, c -> checked[w] = c }
+                        .setPositiveButton("应用") { _, _ ->
+                            for (i in all.indices) {
+                                if (checked[i]) cfg.addCardToMinusOne(all[i].first) else cfg.removeCardFromMinusOne(all[i].first)
+                            }
+                            showSonner("负一屏卡片组合已更新，左滑即刻生效", DotLineSonnerHost.Tone.SUCCESS)
+                            renderAll()
+                        }
+                        .setNegativeButton("取消", null)
+                        .show()
+                })
+                orderBox.addView(unifiedActionRow)
                 curOrder.forEachIndexed { idx, cid ->
                     val oRow = LinearLayout(activity).apply {
                         orientation = LinearLayout.HORIZONTAL
@@ -4438,6 +4670,70 @@ object DxPanelDialog {
                 DxOnboardingDialog.show(activity, featureManager, forceShow = true)
             })
             guideCard.addView(guideRow)
+            guideCard.addView(MiuiWidgets.makeInsetDivider(activity, palette, dpPx))
+
+            val openRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dpPx(16), dpPx(13), dpPx(16), dpPx(13))
+            }
+            val openTextCol = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dpPx(10)
+                }
+            }
+            openTextCol.addView(TextView(activity).apply {
+                text = "点线星轨 · 5秒开屏动效"
+                textSize = 14.2f
+                setTypeface(Typeface.DEFAULT_BOLD)
+                setTextColor(palette.textPrimary)
+            })
+            openTextCol.addView(TextView(activity).apply {
+                text = "60/120Hz 原生矢量星轨 + 48kHz 原创音效 + 15 段线性马达震动"
+                textSize = 11.5f
+                setTextColor(palette.textSecondary)
+                setPadding(0, dpPx(2), 0, 0)
+            })
+            openRow.addView(openTextCol)
+            openRow.addView(MiuiWidgets.makeChip(
+                activity, "立即预览", selected = true, palette = palette, dpPx = dpPx, solidPrimary = true
+            ) {
+                dialog.dismiss()
+                DxOpeningAnimationOverlay.show(activity, featureManager, forcePreview = true)
+            })
+            guideCard.addView(openRow)
+            guideCard.addView(MiuiWidgets.makeInsetDivider(activity, palette, dpPx))
+            guideCard.addView(
+                buildToggleRow(
+                    title = "首次安装自动播放开屏动效",
+                    subtitle = "仅在新安装或版本升级首次打开微信时播放一次",
+                    checked = featureManager.config.isOpeningAnimEnabled()
+                ) { on ->
+                    featureManager.config.setOpeningAnimEnabled(on)
+                    showSonner(if (on) "已开启首次开屏动效" else "已关闭首次开屏动效", DotLineSonnerHost.Tone.INFO)
+                }
+            )
+            guideCard.addView(MiuiWidgets.makeInsetDivider(activity, palette, dpPx))
+            guideCard.addView(
+                buildToggleRow(
+                    title = "开屏原创立体声音效",
+                    subtitle = "自动播放时尊重系统静音模式；手动预览强制可听",
+                    checked = featureManager.config.isOpeningAnimSoundEnabled()
+                ) { on ->
+                    featureManager.config.setOpeningAnimSoundEnabled(on)
+                }
+            )
+            guideCard.addView(MiuiWidgets.makeInsetDivider(activity, palette, dpPx))
+            guideCard.addView(
+                buildToggleRow(
+                    title = "开屏线性马达同步震动",
+                    subtitle = "15 段逐帧对齐的 VibrationEffect 触感波形",
+                    checked = featureManager.config.isOpeningAnimHapticsEnabled()
+                ) { on ->
+                    featureManager.config.setOpeningAnimHapticsEnabled(on)
+                }
+            )
             contentBox.addView(guideCard)
 
             val scanCard = MiuiWidgets.makeGroupCard(activity, palette, dpPx).apply {
@@ -4637,6 +4933,15 @@ object DxPanelDialog {
                     onAction = {
                         dialog.dismiss()
                         DxOnboardingDialog.show(activity, featureManager, forceShow = true)
+                    }
+                ),
+                SearchCmd(
+                    "预览 5 秒点线星轨开屏动效", "全屏体验 60/120Hz 原创星轨动画、48kHz 音效与线性马达震动", "杂项",
+                    listOf("opening", "splash", "constellation", "kaiping", "donghua", "zhendong", "开屏", "动画", "星轨", "震动", "配音"),
+                    Page.MISC,
+                    onAction = {
+                        dialog.dismiss()
+                        DxOpeningAnimationOverlay.show(activity, featureManager, forcePreview = true)
                     }
                 ),
                 SearchCmd(
@@ -4941,8 +5246,8 @@ object DxPanelDialog {
                     Page.MISC
                 ),
                 SearchCmd(
-                    "关于 DX", "查看版本与开源致谢信息", "关于",
-                    listOf("about", "guanyu", "关于"),
+                    "关于 DX", "查看版本信息与开源致谢", "关于",
+                    listOf("about", "qq", "guanyu", "author", "关于", "群"),
                     Page.ABOUT
                 )
             )
@@ -5476,14 +5781,6 @@ object DxPanelDialog {
     private fun copyText(context: Context, label: String, text: String) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         cm?.setPrimaryClip(ClipData.newPlainText(label, text))
-    }
-
-    private fun showShieldSelfTestDialog(activity: Activity) {
-        android.app.AlertDialog.Builder(activity)
-            .setTitle("DX 状态")
-            .setMessage("开源无校验版本运行正常")
-            .setPositiveButton("确定", null)
-            .show()
     }
 
     private fun showSnsCacheRecoveryDialog(
@@ -6150,7 +6447,7 @@ object DxPanelDialog {
             setTextColor(palette.textPrimary)
         })
         sheet.addView(TextView(activity).apply {
-            text = "已打包 $count 项个性化设置（共 ${code.length} 位 32 进制数字+字母编码，含 CRC16 校验，不含本地文件路径与隐私数据）"
+            text = "已采用 DX2 紧凑二进制差分编码打包 $count 项个性化设置（共 ${code.length} 位，比旧版缩短 60–80%，兼容 DX1/DX2 导入，含 CRC16 校验，零隐私数据）"
             textSize = 11.5f
             setTextColor(palette.textSecondary)
             setPadding(0, dpPx(4), 0, dpPx(12))

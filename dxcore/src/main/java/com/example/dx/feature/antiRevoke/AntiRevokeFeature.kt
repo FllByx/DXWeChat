@@ -275,7 +275,12 @@ class AntiRevokeFeature : BaseDxFeature() {
         ctx.anchor("anti-revoke.self-revoke")?.executable?.let { exec ->
             ctx.hooker.hook(key, "dx.anti-revoke.self-d1", exec) { chain ->
                 if (ctx.config.isAntiRevokeBlockSelfEnabled()) {
-                    DxLog.i(TAG, "BLOCKED self-revoke NetSceneRevokeMsg.onGYNetEnd")
+
+                    val dispatched = dispatchNetSceneEndSuccess(chain.thisObject)
+                    DxLog.i(
+                        TAG,
+                        "BLOCKED self-revoke NetSceneRevokeMsg.onGYNetEnd (callbackDispatched=$dispatched)"
+                    )
                     showToast(ctx.appContext, "DX 已拦截自己的撤回操作")
                     return@hook null
                 }
@@ -503,6 +508,7 @@ class AntiRevokeFeature : BaseDxFeature() {
 
         var origMsgId = 0L
         var origCreateTime = 0L
+        var origIsSelf = isSelfRevokeReplaceMsg(replaceMsg)
         if (talker.isNotBlank() && msgSvrId > 0L) {
             try {
                 val storage = resolveMsgStorage(ctx.classLoader)
@@ -514,8 +520,15 @@ class AntiRevokeFeature : BaseDxFeature() {
                     )
                     query.isAccessible = true
                     val origMsg = query.invoke(storage, talker, msgSvrId)
-                    origMsgId = readLongMethod(origMsg, "getMsgId") ?: 0L
-                    origCreateTime = readLongMethod(origMsg, "getCreateTime") ?: 0L
+                    origMsgId = readLongMethod(origMsg, "getMsgId")
+                        ?: origMsg?.let { readLongField(it, "field_msgId") }
+                        ?: 0L
+                    origCreateTime = readLongMethod(origMsg, "getCreateTime")
+                        ?: origMsg?.let { readLongField(it, "field_createTime") }
+                        ?: 0L
+                    if (!origIsSelf && isSelfSentMsg(origMsg)) {
+                        origIsSelf = true
+                    }
                 }
             } catch (_: Throwable) {
             }
@@ -525,9 +538,100 @@ class AntiRevokeFeature : BaseDxFeature() {
             talker = talker,
             msgId = origMsgId,
             msgSvrId = msgSvrId,
-            createTime = origCreateTime
+            createTime = origCreateTime,
+            isSelf = origIsSelf
         )
-        showToast(ctx.appContext, "DX 已保留对方撤回的消息")
+        showToast(
+            ctx.appContext,
+            if (origIsSelf) "DX 已保留自己撤回的消息" else "DX 已保留对方撤回的消息"
+        )
+    }
+
+    internal fun dispatchNetSceneEndSuccess(scene: Any?): Boolean {
+        if (scene == null) return false
+        return try {
+
+            if (tryInvokeSceneCallback(scene, requireExactName = true)) return true
+
+            tryInvokeSceneCallback(scene, requireExactName = false)
+        } catch (t: Throwable) {
+            DxLog.w(TAG, "Failed dispatching IOnSceneEnd callback on blocked self-revoke: ${t.message}", t)
+            false
+        }
+    }
+
+    private fun tryInvokeSceneCallback(scene: Any, requireExactName: Boolean): Boolean {
+        var cls: Class<*>? = scene.javaClass
+        while (cls != null && cls != Any::class.java) {
+            for (f in cls.declaredFields) {
+                if (java.lang.reflect.Modifier.isStatic(f.modifiers)) continue
+                val fType = f.type
+                if (fType.isPrimitive || fType == String::class.java || fType.isArray) continue
+                if (!requireExactName && !fType.isInterface && !fType.name.startsWith("com.tencent.mm.modelbase.")) {
+                    continue
+                }
+                val cb = try {
+                    f.isAccessible = true
+                    f.get(scene)
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                if (cb === scene) continue
+                val m = findOnSceneEndMethod(fType, cb.javaClass, scene, requireExactName) ?: continue
+                try {
+                    m.isAccessible = true
+                    m.invoke(cb, 0, 0, "", scene)
+                    return true
+                } catch (t: Throwable) {
+                    DxLog.w(TAG, "IOnSceneEnd invoke failed on ${cb.javaClass.name}#${m.name}: ${t.message}", t)
+                }
+            }
+            cls = cls.superclass
+        }
+        return false
+    }
+
+    private fun findOnSceneEndMethod(
+        declaredType: Class<*>,
+        runtimeClass: Class<*>,
+        scene: Any,
+        requireExactName: Boolean
+    ): Method? {
+        fun matches(m: Method, allowObjectParam: Boolean): Boolean {
+            if (java.lang.reflect.Modifier.isStatic(m.modifiers)) return false
+            if (m.returnType != Void.TYPE) return false
+            if (requireExactName && m.name != "onSceneEnd") return false
+            val p = m.parameterTypes
+            if (p.size != 4) return false
+            if (p[0] != Int::class.javaPrimitiveType) return false
+            if (p[1] != Int::class.javaPrimitiveType) return false
+            if (p[2] != String::class.java) return false
+            if (!allowObjectParam && p[3] == Any::class.java) return false
+            return p[3].isInstance(scene)
+        }
+
+        fun searchClass(start: Class<*>, allowObjectParam: Boolean): Method? {
+            for (m in start.methods) {
+                if (matches(m, allowObjectParam)) return m
+            }
+            var c: Class<*>? = start
+            while (c != null && c != Any::class.java) {
+                for (m in c.declaredMethods) {
+                    if (matches(m, allowObjectParam)) return m
+                }
+                c = c.superclass
+            }
+            return null
+        }
+
+        return searchClass(declaredType, allowObjectParam = false)
+            ?: searchClass(runtimeClass, allowObjectParam = false)
+            ?: if (requireExactName) {
+                searchClass(declaredType, allowObjectParam = true)
+                    ?: searchClass(runtimeClass, allowObjectParam = true)
+            } else {
+                null
+            }
     }
 
     private fun insertGrayTipAsync(

@@ -609,7 +609,7 @@ object ChatSwipeQuoteEngine {
         if (animateBack) {
             session.row.animate()
                 .translationX(0f)
-                .setDuration(230L)
+                .setDuration(configRef?.scaleBubbleAnimDuration(230L) ?: 230L)
                 .setInterpolator(OvershootInterpolator(1.05f))
                 .start()
             session.overlay?.fadeOutAndDetach()
@@ -1361,7 +1361,7 @@ object ChatSwipeQuoteEngine {
             if (pulse) {
                 pulseAnim?.cancel()
                 pulseAnim = ValueAnimator.ofFloat(1.0f, 1.20f, 1.04f).apply {
-                    duration = 210L
+                    duration = configRef?.scaleBubbleAnimDuration(210L) ?: 210L
                     interpolator = DecelerateInterpolator()
                     addUpdateListener {
                         popScale = it.animatedValue as Float
@@ -1378,7 +1378,7 @@ object ChatSwipeQuoteEngine {
             pulseAnim?.cancel()
             fadeAnim?.cancel()
             fadeAnim = ValueAnimator.ofFloat(1f, 0f).apply {
-                duration = 170L
+                duration = configRef?.scaleBubbleAnimDuration(170L) ?: 170L
                 interpolator = DecelerateInterpolator()
                 addUpdateListener {
                     fadeFactor = it.animatedValue as Float
