@@ -326,7 +326,9 @@ class GlobalBgFeature : BaseDxFeature() {
             "AppBrand", "WebView", "SnsBrowse", "SnsUpload", "WalletPwd",
             "Lens", "ImagePreview", "CropImage", "Live", "Finder",
             "WebWX", "ExtDevice", "LoginDevice", "OnlineDevice", "MultiDevice",
-            "Exdevice", "LiteApp"
+            "Exdevice", "LiteApp",
+            "ProfileHdHeadImg", "HdHeadImg", "GetHdHeadImage", "ShowHeadImg",
+            "PreviewHdHeadImg", "AvatarPreview", "BigImage", "PhotoView"
         )
 
         data class BgPack(
@@ -1306,7 +1308,7 @@ class GlobalBgFeature : BaseDxFeature() {
                 var boxH = (view.height - padT - padB).coerceAtLeast(0)
                 if (boxW <= 0 || boxH <= 0) return
 
-                if (view is ImageView) {
+                if (view is ImageView && view.scaleType != ImageView.ScaleType.FIT_XY) {
                     val d = view.drawable
                     if (d != null) {
                         val db = d.bounds

@@ -294,14 +294,20 @@ internal object WeChatRealDataProvider {
         DxLog.w(TAG, "openOtherDevicesPage: no declared device login activity found (manifestSize=${declared.size})")
     }
 
+    @Volatile private var lastMeAvatarDrawableId: Int = 0
+
     fun updateFromMeTab(nickname: String?, avatarDrawable: Drawable?) {
         if (!nickname.isNullOrBlank() && nickname != cachedNickname) {
             cachedNickname = nickname.trim()
         }
         if (avatarDrawable != null) {
-            drawableToBitmap(avatarDrawable)?.let { bmp ->
-                if (bmp.width >= 32 && bmp.height >= 32) {
-                    cachedAvatar = bmp
+            val dId = System.identityHashCode(avatarDrawable)
+            if (dId != lastMeAvatarDrawableId || cachedAvatar == null || cachedAvatar?.isRecycled == true) {
+                drawableToBitmap(avatarDrawable)?.let { bmp ->
+                    if (bmp.width >= 32 && bmp.height >= 32) {
+                        cachedAvatar = bmp
+                        lastMeAvatarDrawableId = dId
+                    }
                 }
             }
         }
@@ -2417,12 +2423,19 @@ internal object WeChatRealDataProvider {
             if (d is BitmapDrawable && d.bitmap != null && !d.bitmap.isRecycled) {
                 return d.bitmap
             }
-            val w = d.intrinsicWidth.takeIf { it > 0 } ?: 160
-            val h = d.intrinsicHeight.takeIf { it > 0 } ?: 160
+            val origBounds = d.copyBounds()
+            val w = (origBounds.width().takeIf { it > 0 } ?: d.intrinsicWidth.takeIf { it > 0 } ?: 160).coerceIn(32, 512)
+            val h = (origBounds.height().takeIf { it > 0 } ?: d.intrinsicHeight.takeIf { it > 0 } ?: 160).coerceIn(32, 512)
             val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
-            d.setBounds(0, 0, w, h)
-            d.draw(canvas)
+            try {
+                d.setBounds(0, 0, w, h)
+                d.draw(canvas)
+            } finally {
+                if (!origBounds.isEmpty) {
+                    d.bounds = origBounds
+                }
+            }
             bmp
         } catch (_: Throwable) {
             null
