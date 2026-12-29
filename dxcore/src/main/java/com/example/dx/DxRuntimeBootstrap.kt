@@ -25,12 +25,11 @@ import com.example.dx.infra.DxFontManager
 import com.example.dx.infra.DxHookBackend
 import com.example.dx.infra.DxHooker
 import com.example.dx.infra.DxLog
-
+import com.example.dx.infra.DxV2ModulePackBridge
 import com.example.dx.infra.FeatureState
 import com.example.dx.infra.PrivacyBlurEngine
 import com.example.dx.infra.TabPurifyEngine
 import com.example.dx.ui.SettingsEntry
-
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -251,10 +250,10 @@ class DxRuntimeBootstrap : DxCoreEntrypoint {
         hooker: DxHooker
     ) {
         try {
-
-            val config = DxConfig.fromContext(appContext)
-            if (config.runUpgradeMigrationsIfNeeded()) {
-                DxLog.i(TAG, "Applied v1.0.3 upgrade migration")
+            val isPushOnly = (mode == ProcessMode.PUSH_ONLY)
+            val config = DxConfig.fromContext(appContext, readOnly = isPushOnly)
+            if (!isPushOnly && config.runUpgradeMigrationsIfNeeded()) {
+                DxLog.i(TAG, "Applied v1.0.3 upgrade migration: cleared prior onboarding/opening records while preserving personal config")
             }
             DxLog.configure(level = config.getLogLevel(), keepLogs = config.getKeepLogs())
 
@@ -304,6 +303,13 @@ class DxRuntimeBootstrap : DxCoreEntrypoint {
                     "${builtinDexLib.effectiveTagCount} TAGs, ${nonHookableFilter.size} nonhookables | " +
                     "hostFp=${hostFingerprint.shortLabel()}"
             )
+            if (anchorTable.anchors.isEmpty()) {
+                DxLog.e(
+                    TAG,
+                    "Target anchor vault is EMPTY or unavailable (anchorsTotal=0)! " +
+                        "Anchor-dependent features cannot be verified until the target catalog loads."
+                )
+            }
 
             val dexKitSearcher = DexKitShapeSearcher(
                 hostApkPath = hostApkPath,
@@ -404,17 +410,22 @@ class DxRuntimeBootstrap : DxCoreEntrypoint {
                     featureManagerProvider = { activeFeatureManager }
                 )
                 fm.rebroadcastLatestStatus()
-                Handler(Looper.getMainLooper()).postDelayed({
-                    try {
-                        Toast.makeText(
-                            appContext,
-                            "DX 安全模式：检测到连续启动闪退，已临时停用功能，请导出日志反馈",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    } catch (_: Throwable) {
-                    }
-                }, 1200L)
+                showStartupToastSafe(
+                    appContext,
+                    "DX 安全模式：检测到连续启动闪退，已临时停用功能，请导出日志反馈",
+                    1200L
+                )
                 return
+            }
+
+            val v2Outcome = DxV2ModulePackBridge.mountIfActiveAtColdBoot(
+                appContext = appContext,
+                config = config,
+                baseDir = baseDir,
+                frameworkLabel = frameworkLabel
+            )
+            if (v2Outcome.active) {
+                DxLog.i(TAG, "Cold-boot V2 takeover active: ${v2Outcome.summary}")
             }
 
             val report = fm.initializeAtStartup(allowDexKitFallback = false)
@@ -425,16 +436,12 @@ class DxRuntimeBootstrap : DxCoreEntrypoint {
             }
 
             if (DxConfig.ALL_FEATURE_KEYS.none { config.isFeatureEnabled(it) }) {
-                Handler(Looper.getMainLooper()).postDelayed({
-                    try {
-                        Toast.makeText(
-                            appContext,
-                            "DX 已成功挂载 (${report.featureAnchorsResolvedCount}/${report.features.size}) · 请前往「我→设置→DX设置」或首页「+」开启功能",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    } catch (_: Throwable) {
-                    }
-                }, 1800L)
+                val mountMsg = if (report.isTargetCatalogEmpty) {
+                    "DX 已挂载，但目标锚点库为空 (0 锚点) · 请前往「DX设置 → 系统与关于」检查"
+                } else {
+                    "DX 已成功挂载 (${report.featureAnchorsResolvedCount}/${report.features.size}) · 请前往「我→设置→DX设置」或首页「+」开启功能"
+                }
+                showStartupToastSafe(appContext, mountMsg, 1800L)
             }
 
             try {
@@ -519,17 +526,27 @@ class DxRuntimeBootstrap : DxCoreEntrypoint {
 
             fm.rebroadcastLatestStatus()
 
+            val anchorsTotal = report.anchors.size
+            val emptyCatalog = anchorsTotal == 0
             val halfReady = report.features.size / 2
             val missingAnchors = report.countsByStatus[com.example.dx.anchor.AnchorStatus.MISSING] ?: 0
             val degradedInTinker = tinkerPatchTag.isNotBlank() &&
                 report.featureAnchorsResolvedCount < report.features.size
-            if ((report.featureAnchorsResolvedCount < halfReady || degradedInTinker || missingAnchors > 0) &&
-                !profileStore.hostProfileFile().isFile
-            ) {
+            if (emptyCatalog) {
+                DxLog.w(
+                    TAG,
+                    "Target vault empty/unavailable (anchorsTotal=0, ready=${report.featureAnchorsResolvedCount}/${report.features.size}); " +
+                        "auto-DexKit scan will NOT be suppressed."
+                )
+            }
+            val needsAutoScan = emptyCatalog ||
+                ((report.featureAnchorsResolvedCount < halfReady || degradedInTinker || missingAnchors > 0) &&
+                    !profileStore.hostProfileFile().isFile)
+            if (needsAutoScan) {
                 DxLog.w(
                     TAG,
                     "Host ${hostFingerprint.shortLabel()} matched ${report.featureAnchorsResolvedCount}/${report.features.size} features " +
-                        "(missing=$missingAnchors, tinker=$tinkerPatchTag); scheduling background DEX library scan..."
+                        "(anchorsTotal=$anchorsTotal, missing=$missingAnchors, tinker=$tinkerPatchTag); scheduling background DEX library scan..."
                 )
                 scheduleAutoDexScan(appContext, fm)
             }
@@ -742,6 +759,23 @@ class DxRuntimeBootstrap : DxCoreEntrypoint {
         return false
     }
 
+    private fun showStartupToastSafe(appContext: Context, message: String, delayMs: Long = 0L) {
+        val showBlock = Runnable {
+            try {
+                val safeCtx = appContext.applicationContext ?: appContext
+                Toast.makeText(safeCtx, message, Toast.LENGTH_LONG).show()
+            } catch (_: android.view.WindowManager.BadTokenException) {
+            } catch (_: Throwable) {
+            }
+        }
+        val handler = Handler(Looper.getMainLooper())
+        if (delayMs > 0L) {
+            handler.postDelayed(showBlock, delayMs)
+        } else {
+            handler.post(showBlock)
+        }
+    }
+
     private fun scheduleAutoDexScan(appContext: Context, fm: FeatureManager) {
         val t = Thread({
             try {
@@ -752,17 +786,12 @@ class DxRuntimeBootstrap : DxCoreEntrypoint {
             fm.scanHostDexAsync(
                 onProgress = null,
                 onComplete = { summary, report ->
-                    Handler(Looper.getMainLooper()).post {
-                        try {
-                            val msg = if (summary.nativeEngineError != null && summary.dexCount == 0) {
-                                "DX 自动扫描 DEX 失败：${summary.nativeEngineError}"
-                            } else {
-                                "DX 已自动适配当前微信 DEX：命中 ${summary.resolvedCount}/${summary.totalCount} 锚点，就绪 ${report.featureAnchorsResolvedCount}/${report.features.size}"
-                            }
-                            Toast.makeText(appContext, msg, Toast.LENGTH_LONG).show()
-                        } catch (_: Throwable) {
-                        }
+                    val msg = if (summary.nativeEngineError != null && summary.dexCount == 0) {
+                        "DX 自动扫描 DEX 失败：${summary.nativeEngineError}"
+                    } else {
+                        "DX 已自动适配当前微信 DEX：命中 ${summary.resolvedCount}/${summary.totalCount} 锚点，就绪 ${report.featureAnchorsResolvedCount}/${report.features.size}"
                     }
+                    showStartupToastSafe(appContext, msg, 0L)
                 }
             )
         }, "dx-auto-dex-scan")

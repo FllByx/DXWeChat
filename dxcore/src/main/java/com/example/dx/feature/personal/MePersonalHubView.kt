@@ -16,6 +16,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.dx.feature.globalBg.MaterialMonetScheme
 import com.example.dx.infra.DxConfig
+import com.example.dx.infra.DxFontManager
+import com.example.dx.ui.DotLineGlyph
 import com.example.dx.ui.components.DotLineNumberFlowView
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -74,14 +76,17 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
         val showPickup = config.isMeHubPickupEnabled()
         val showAnniversary = config.isMeHubAnniversaryEnabled()
         val showNotes = config.isMeHubNotesEnabled()
-        val cardRadDp = config.getMeHubCardRadiusDp()
+        val cardRadDp = DxUnifiedCardKit.resolveCardRadiusDp(config)
+        val opacityPct = config.getMomentsCardOpacityPct()
+        val strokeLevel = config.getDotLineStrokeLevel()
+        val uiScale = config.uiScaleFactor().coerceIn(0.85f, 1.22f)
         val order = config.getMeHubCardOrder()
         val hiddenMeCards = config.getMeHubHiddenCards()
         val nowBucket = (System.currentTimeMillis() / 60000L).toInt()
 
         var sig = scheme.cardSurface xor (scheme.primary shl 1) xor (if (scheme.isDark) 0x55AA else 0)
         sig = sig * 31 + (if (showSchedule) 1 else 0) + (if (showPickup) 8 else 0) + (if (showAnniversary) 2 else 0) + (if (showNotes) 4 else 0)
-        sig = sig * 31 + cardRadDp + (if (editMode) 0x777 else 0) + config.getUiScalePct() * 17
+        sig = sig * 31 + cardRadDp + opacityPct * 7 + strokeLevel * 23 + (if (editMode) 0x777 else 0) + config.getUiScalePct() * 17
         sig = sig * 31 + order.hashCode() + hiddenMeCards.hashCode() * 13
         sig = sig * 31 + PersonalDataStore.dataVersion.toInt()
         sig = sig * 31 + nowBucket
@@ -90,11 +95,12 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
 
         removeAllViews()
 
-        val inkPrimary = if (scheme.isDark) 0xFFF2F4F8.toInt() else 0xFF14161A.toInt()
-        val inkSecondary = if (scheme.isDark) 0xFF9EA6B4.toInt() else 0xFF6B7280.toInt()
-        val borderStroke = if (scheme.isDark) 0x33FFFFFF else 0x1F14161A
-        val softChipBg = if (scheme.isDark) 0x1AFFFFFF else 0x0D14161A
-        val cardFill = scheme.cardSurface
+        val inkPrimary = scheme.onSurface
+        val inkSecondary = scheme.onSurfaceVariant
+        val borderStroke = DxUnifiedCardKit.resolveDotLineStrokeColor(scheme, config)
+        val strokePx = DxUnifiedCardKit.resolveDotLineStrokePx(dp, config)
+        val softChipBg = scheme.searchPillSurface
+        val cardFill = DxUnifiedCardKit.resolveCardSurfaceColor(scheme, config)
         val accent = scheme.primary
 
         fun makeCardContainer(cardId: String, isEnabled: Boolean): LinearLayout = LinearLayout(context).apply {
@@ -105,15 +111,13 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
                 cornerRadius = cardRadDp * dp
                 setColor(cardFill)
                 setStroke(
-                    dpPx(1),
-                    if (editMode) ((accent and 0x00FFFFFF) or 0x77000000) else borderStroke,
-                    if (editMode) dpPx(5).toFloat() else 0f,
-                    if (editMode) dpPx(3).toFloat() else 0f
+                    strokePx,
+                    if (editMode) ((accent and 0x00FFFFFF) or 0x66000000) else borderStroke
                 )
             }
-            alpha = if (editMode && !isEnabled) 0.48f else 1f
+            alpha = if (editMode && !isEnabled) 0.45f else 1f
             layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dpPx(10)
+                bottomMargin = dpPx(11)
             }
             setOnLongClickListener {
                 editMode = !editMode
@@ -122,17 +126,31 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
             }
         }
 
-        fun makePillBtn(label: String, emphasized: Boolean = false, onClick: () -> Unit): TextView = TextView(context).apply {
+        fun makePillBtn(label: String, emphasized: Boolean = false, solidPrimary: Boolean = false, onClick: () -> Unit): TextView = TextView(context).apply {
             text = label
-            textSize = 11f
+            textSize = 11f * uiScale
             setTypeface(Typeface.DEFAULT_BOLD)
-            setTextColor(if (emphasized) accent else inkSecondary)
-            setPadding(dpPx(9), dpPx(4), dpPx(9), dpPx(4))
+            setTextColor(
+                when {
+                    solidPrimary -> scheme.onPrimary
+                    emphasized -> accent
+                    else -> inkSecondary
+                }
+            )
+            setPadding(dpPx(10), dpPx(4), dpPx(10), dpPx(4))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = 10f * dp
-                setColor(if (emphasized) ((accent and 0x00FFFFFF) or 0x18000000) else softChipBg)
-                setStroke(dpPx(1), if (emphasized) ((accent and 0x00FFFFFF) or 0x55000000) else borderStroke)
+                cornerRadius = 999f * dp
+                setColor(
+                    when {
+                        solidPrimary -> accent
+                        emphasized -> ((accent and 0x00FFFFFF) or 0x1A000000)
+                        else -> softChipBg
+                    }
+                )
+                if (!solidPrimary) {
+                    setStroke(strokePx, if (emphasized) ((accent and 0x00FFFFFF) or 0x55000000) else borderStroke)
+                }
             }
             layoutParams = LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginStart = dpPx(6)
@@ -161,14 +179,16 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
             }
             titleWrap.addView(TextView(context).apply {
                 text = title
-                textSize = 14f
+                textSize = 14f * uiScale
                 setTypeface(Typeface.DEFAULT_BOLD)
                 setTextColor(inkPrimary)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             })
             if (!subtitle.isNullOrBlank()) {
                 titleWrap.addView(TextView(context).apply {
                     text = " · $subtitle"
-                    textSize = 11.5f
+                    textSize = 11.5f * uiScale
                     setTextColor(inkSecondary)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
@@ -187,6 +207,88 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
             setBackgroundColor(borderStroke)
         }
 
+        fun wrapWithEditBarIfNeeded(
+            cardView: View,
+            cardId: String,
+            cardIdx: Int,
+            currentlyOn: Boolean,
+            onToggleVisible: (Boolean) -> Unit
+        ): View {
+            if (!editMode) return cardView
+            val wrapper = LinearLayout(context).apply {
+                orientation = VERTICAL
+                layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dpPx(12)
+                }
+            }
+            val bar = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dpPx(6), dpPx(2), dpPx(4), dpPx(6))
+            }
+
+            bar.addView(TextView(context).apply {
+                text = "⋮⋮"
+                textSize = 12.5f * uiScale
+                setTypeface(Typeface.DEFAULT_BOLD)
+                setTextColor(inkSecondary)
+                setPadding(0, 0, dpPx(6), 0)
+            })
+            val labelWrap = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            labelWrap.addView(TextView(context).apply {
+                text = DxConfig.cardDisplayName(cardId)
+                textSize = 11.8f * uiScale
+                setTypeface(Typeface.DEFAULT_BOLD)
+                setTextColor(inkPrimary)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            val originLabel = if (cardId in DxConfig.MINUS_ONE_DEFAULT_ORDER) "负一屏" else "个人空间"
+            labelWrap.addView(TextView(context).apply {
+                text = " · $originLabel"
+                textSize = 10.5f * uiScale
+                setTextColor(inkSecondary)
+                maxLines = 1
+            })
+            bar.addView(labelWrap)
+            if (cardIdx > 0) {
+                bar.addView(makePillBtn("↑") {
+                    val next = order.toMutableList()
+                    java.util.Collections.swap(next, cardIdx, cardIdx - 1)
+                    config.setMeHubCardOrder(next)
+                    refresh(activity, config, scheme, force = true)
+                })
+            }
+            if (cardIdx < order.lastIndex) {
+                bar.addView(makePillBtn("↓") {
+                    val next = order.toMutableList()
+                    java.util.Collections.swap(next, cardIdx, cardIdx + 1)
+                    config.setMeHubCardOrder(next)
+                    refresh(activity, config, scheme, force = true)
+                })
+            }
+            bar.addView(makePillBtn(
+                label = if (currentlyOn) "显示中" else "已隐藏",
+                emphasized = false,
+                solidPrimary = currentlyOn
+            ) {
+                onToggleVisible(!currentlyOn)
+                refresh(activity, config, scheme, force = true)
+            })
+            wrapper.addView(bar)
+            (cardView.layoutParams as? MarginLayoutParams)?.let { lp ->
+                lp.bottomMargin = 0
+                cardView.layoutParams = lp
+            }
+            cardView.alpha = if (currentlyOn) 1f else 0.45f
+            wrapper.addView(cardView)
+            return wrapper
+        }
+
         val hasExtraUnifiedCards = order.any { it !in DxConfig.ME_HUB_DEFAULT_ORDER && it !in hiddenMeCards }
         if (showSchedule || showPickup || showAnniversary || showNotes || hasExtraUnifiedCards || editMode) {
             val secBar = LinearLayout(context).apply {
@@ -195,78 +297,38 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
                 setPadding(dpPx(4), 0, dpPx(2), dpPx(8))
             }
             secBar.addView(TextView(context).apply {
-                text = if (editMode) "编辑个人空间 · 自由增减与排序" else "个人空间 · DOT-LINE"
-                textSize = 11f
+                text = if (editMode) "编辑个人空间 · 增减与排序" else "个人空间 · DOT-LINE"
+                textSize = 11f * uiScale
                 letterSpacing = 0.06f
                 setTypeface(Typeface.DEFAULT_BOLD)
                 setTextColor(if (editMode) accent else inkSecondary)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
                 layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
             if (editMode) {
                 secBar.addView(makePillBtn("+ 卡片", emphasized = true) {
-                    val allCards = DxConfig.UNIFIED_ALL_CARDS
-                    val labels = allCards.map { (id, name) ->
-                        val srcTag = if (id in DxConfig.MINUS_ONE_DEFAULT_ORDER) "负一屏" else "个人空间"
-                        "$name（$srcTag）"
-                    }.toTypedArray()
-                    val checked = BooleanArray(allCards.size) { i -> config.isMeHubCardActive(allCards[i].first) }
-                    try {
-                        android.app.AlertDialog.Builder(activity)
-                            .setTitle("自定义个人空间卡片（支持全部 9 张卡片自由混排）")
-                            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
-                                checked[which] = isChecked
-                            }
-                            .setPositiveButton("应用") { _, _ ->
-                                for (i in allCards.indices) {
-                                    val id = allCards[i].first
-                                    if (checked[i]) config.addCardToMeHub(id) else config.removeCardFromMeHub(id)
-                                }
-                                refresh(activity, config, scheme, force = true)
-                            }
-                            .setNegativeButton("取消", null)
-                            .show()
-                    } catch (_: Throwable) {
+                    val activeSet = DxConfig.UNIFIED_ALL_CARD_IDS.filter { config.isMeHubCardActive(it) }.toSet()
+                    DxUnifiedCardKit.showUnifiedCardPickerDialog(
+                        activity = activity,
+                        title = "自定义个人空间卡片",
+                        subtitle = "自由混排负一屏与个人空间模块 · 实时生效",
+                        scheme = scheme,
+                        config = config,
+                        initialSelectedIds = activeSet
+                    ) { selectedIds ->
+                        for ((id, _) in DxConfig.UNIFIED_ALL_CARDS) {
+                            if (id in selectedIds) config.addCardToMeHub(id) else config.removeCardFromMeHub(id)
+                        }
+                        refresh(activity, config, scheme, force = true)
                     }
                 })
             }
-            secBar.addView(makePillBtn(if (editMode) "完成" else "编辑", emphasized = editMode) {
+            secBar.addView(makePillBtn(if (editMode) "完成" else "编辑", emphasized = false, solidPrimary = editMode) {
                 editMode = !editMode
                 refresh(activity, config, scheme, force = true)
             })
             addView(secBar)
-        }
-
-        fun makeEditControls(cardId: String, cardIdx: Int, currentlyOn: Boolean, onToggleVisible: (Boolean) -> Unit): List<View> {
-            val btns = ArrayList<View>(4)
-
-            btns.add(TextView(context).apply {
-                text = "⋮⋮"
-                textSize = 13f
-                setTypeface(Typeface.DEFAULT_BOLD)
-                setTextColor(inkSecondary)
-                setPadding(dpPx(4), 0, dpPx(4), 0)
-            })
-            if (cardIdx > 0) {
-                btns.add(makePillBtn("↑") {
-                    val next = order.toMutableList()
-                    java.util.Collections.swap(next, cardIdx, cardIdx - 1)
-                    config.setMeHubCardOrder(next)
-                    refresh(activity, config, scheme, force = true)
-                })
-            }
-            if (cardIdx < order.lastIndex) {
-                btns.add(makePillBtn("↓") {
-                    val next = order.toMutableList()
-                    java.util.Collections.swap(next, cardIdx, cardIdx + 1)
-                    config.setMeHubCardOrder(next)
-                    refresh(activity, config, scheme, force = true)
-                })
-            }
-            btns.add(makePillBtn(if (currentlyOn) "隐藏" else "显示", emphasized = !currentlyOn) {
-                onToggleVisible(!currentlyOn)
-                refresh(activity, config, scheme, force = true)
-            })
-            return btns
         }
 
         order.forEachIndexed { cardIdx, cardId ->
@@ -297,30 +359,39 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
                             title = "今日课程",
                             subtitle = "第${week}周 ${PersonalDataStore.dayOfWeekShortLabel(dow)}",
                             actions = if (editMode) {
-                                makeEditControls(cardId, cardIdx, showSchedule) { config.setMeHubScheduleEnabled(it) }
+                                emptyList()
                             } else {
                                 listOf(
                                     makePillBtn("导入") {
-                                        android.app.AlertDialog.Builder(activity)
-                                            .setTitle("选择课表导入方式")
-                                            .setItems(
-                                                arrayOf(
-                                                    "教务直连导入（拾光仓库 175+ 高校 / WakeUp 口令）",
-                                                    "本地文件导入（.wakeup_schedule / .ics / JSON）"
+                                        DxUnifiedCardKit.showDotLineChoiceDialog(
+                                            activity = activity,
+                                            title = "选择课表导入方式",
+                                            subtitle = "支持高校教务直连与本地课表文件",
+                                            scheme = scheme,
+                                            config = config,
+                                            options = listOf(
+                                                Triple(
+                                                    DotLineGlyph.OPEN_EXT,
+                                                    "教务直连导入",
+                                                    "拾光仓库 175+ 高校教务系统 / WakeUp 分享口令"
+                                                ),
+                                                Triple(
+                                                    DotLineGlyph.SAVE_DOWNLOAD,
+                                                    "本地文件导入",
+                                                    "支持 .wakeup_schedule / .ics 日历 / JSON 文件"
                                                 )
-                                            ) { _, which ->
-                                                if (which == 0) {
-                                                    DxInAppEduImporter.launchEduImport(activity) {
-                                                        refresh(activity, config, scheme, force = true)
-                                                    }
-                                                } else {
-                                                    MePersonalHubEngine.launchScheduleImportPicker(activity) {
-                                                        refresh(activity, config, scheme, force = true)
-                                                    }
+                                            )
+                                        ) { which ->
+                                            if (which == 0) {
+                                                DxInAppEduImporter.launchEduImport(activity) {
+                                                    refresh(activity, config, scheme, force = true)
+                                                }
+                                            } else {
+                                                MePersonalHubEngine.launchScheduleImportPicker(activity) {
+                                                    refresh(activity, config, scheme, force = true)
                                                 }
                                             }
-                                            .setNegativeButton("取消", null)
-                                            .show()
+                                        }
                                     },
                                     makePillBtn("周课表", emphasized = true) { openTimetable() }
                                 )
@@ -433,7 +504,7 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
                             card.addView(row)
                         }
                     }
-                    addView(card)
+                    addView(wrapWithEditBarIfNeeded(card, cardId, cardIdx, showSchedule) { config.setMeHubScheduleEnabled(it) })
                 }
 
                 DxConfig.ME_HUB_CARD_PICKUP -> if (showPickup || editMode) {
@@ -449,7 +520,7 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
                             title = "待取快递",
                             subtitle = if (pending.isEmpty()) "无待取包裹" else "${pending.size} 件待取",
                             actions = if (editMode) {
-                                makeEditControls(cardId, cardIdx, showPickup) { config.setMeHubPickupEnabled(it) }
+                                emptyList()
                             } else {
                                 listOf(makePillBtn("+ 取件码", emphasized = true) { openPickup() })
                             }
@@ -497,7 +568,7 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
                             card.addView(pRow)
                         }
                     }
-                    addView(card)
+                    addView(wrapWithEditBarIfNeeded(card, cardId, cardIdx, showPickup) { config.setMeHubPickupEnabled(it) })
                 }
 
                 DxConfig.ME_HUB_CARD_ANNIVERSARY -> if (showAnniversary || editMode) {
@@ -512,7 +583,7 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
                             title = "纪念日",
                             subtitle = if (snap.anniversaries.isEmpty()) "倒数 · 农历" else "${snap.anniversaries.size} 项",
                             actions = if (editMode) {
-                                makeEditControls(cardId, cardIdx, showAnniversary) { config.setMeHubAnniversaryEnabled(it) }
+                                emptyList()
                             } else {
                                 listOf(makePillBtn("+ 管理", emphasized = true) { openAnn() })
                             }
@@ -608,7 +679,7 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
                             card.addView(gridRow)
                         }
                     }
-                    addView(card)
+                    addView(wrapWithEditBarIfNeeded(card, cardId, cardIdx, showAnniversary) { config.setMeHubAnniversaryEnabled(it) })
                 }
 
                 DxConfig.ME_HUB_CARD_NOTES -> if (showNotes || editMode) {
@@ -623,7 +694,7 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
                             title = "随记",
                             subtitle = if (snap.notes.isEmpty()) "便签" else "${snap.notes.size} 条",
                             actions = if (editMode) {
-                                makeEditControls(cardId, cardIdx, showNotes) { config.setMeHubNotesEnabled(it) }
+                                emptyList()
                             } else {
                                 listOf(makePillBtn("+ 记一笔", emphasized = true) { openNotes() })
                             }
@@ -666,7 +737,7 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
                             card.addView(noteRow)
                         }
                     }
-                    addView(card)
+                    addView(wrapWithEditBarIfNeeded(card, cardId, cardIdx, showNotes) { config.setMeHubNotesEnabled(it) })
                 }
 
                 DxConfig.M1_CARD_FLIP,
@@ -686,36 +757,27 @@ class MePersonalHubView(context: Context) : LinearLayout(context) {
                             containerWidthPx = contentW
                         )
                         if (cardBody != null) {
-                            if (editMode) {
-                                val wrap = makeCardContainer(cardId, isOn)
-                                wrap.addView(
-                                    makeCardHeader(
-                                        title = DxConfig.cardDisplayName(cardId),
-                                        subtitle = "来自负一屏",
-                                        actions = makeEditControls(cardId, cardIdx, isOn) { nextOn ->
-                                            if (nextOn) config.addCardToMeHub(cardId) else config.removeCardFromMeHub(cardId)
-                                        }
-                                    )
-                                )
-                                wrap.addView(cardBody)
-                                addView(wrap)
-                            } else {
-                                cardBody.layoutParams = LayoutParams(
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ViewGroup.LayoutParams.WRAP_CONTENT
-                                ).apply { bottomMargin = dpPx(10) }
-                                cardBody.setOnLongClickListener {
-                                    editMode = true
-                                    refresh(activity, config, scheme, force = true)
-                                    true
-                                }
-                                addView(cardBody)
+                            cardBody.layoutParams = LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply { bottomMargin = dpPx(11) }
+                            cardBody.setOnLongClickListener {
+                                editMode = !editMode
+                                refresh(activity, config, scheme, force = true)
+                                true
                             }
+                            addView(
+                                wrapWithEditBarIfNeeded(cardBody, cardId, cardIdx, isOn) { nextOn ->
+                                    if (nextOn) config.addCardToMeHub(cardId) else config.removeCardFromMeHub(cardId)
+                                }
+                            )
                         }
                     }
                 }
             }
         }
+
+        DxFontManager.applyToViewTree(this)
 
         if (!playedEntranceAnim && childCount > 0) {
             playedEntranceAnim = true

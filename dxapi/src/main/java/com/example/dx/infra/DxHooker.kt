@@ -67,14 +67,14 @@ class DxHooker(val backend: DxHookBackend) {
             handlesByOwner
                 .computeIfAbsent(ownerKey) { CopyOnWriteArrayList() }
                 .add(handle)
-            if (true) {
+            if (BuildConfig.DX_SENSITIVE_LOG) {
                 DxLog.i(TAG, "Hooked [$hookId] (${backend.backendName}) -> ${executable.declaringClass.name}#${executable.name}")
             } else {
                 DxLog.i(TAG, "Hooked [$hookId] (${backend.backendName})")
             }
             handle
         } catch (t: Throwable) {
-            if (true) {
+            if (BuildConfig.DX_SENSITIVE_LOG) {
                 DxLog.e(
                     TAG,
                     "Hook install failed [$hookId] (${backend.backendName}) -> ${executable.declaringClass.name}#${executable.name}: ${t.message}",

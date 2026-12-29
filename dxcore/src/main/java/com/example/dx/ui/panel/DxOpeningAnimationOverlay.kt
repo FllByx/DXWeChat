@@ -43,6 +43,7 @@ import com.example.dx.infra.DxFontManager
 import com.example.dx.infra.DxLog
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -61,13 +62,17 @@ object DxOpeningAnimationOverlay {
     const val DURATION_SEC = 5.0f
     const val TAP_READY_SEC = 4.55f
     const val AUDIO_ASSET_NAME = "audio/dx_opening_v1.m4a"
-    const val FREE_ANTI_SCAM_NOTICE = "DX 为 GPL-3.0 开源免费模块，付费均属诈骗"
-    const val TARGET_VOLUME_RATIO = 0.50f
+    const val FREE_ANTI_SCAM_NOTICE = "DX 为免费开源模块，付费均属诈骗"
+    const val TARGET_VOLUME_RATIO = 0.20f
 
     fun computeTargetMediaVolume(maxVol: Int): Int {
         if (maxVol <= 0) return 0
         return (maxVol * TARGET_VOLUME_RATIO).roundToInt().coerceIn(1, maxVol)
     }
+
+    fun shouldPlayAudio(config: DxConfig, forcePreview: Boolean): Boolean = true
+
+    fun shouldPlayHaptics(config: DxConfig, forcePreview: Boolean): Boolean = true
 
     val DX_OPENING_V1_TIMINGS = longArrayOf(
         80L, 32L,
@@ -173,13 +178,27 @@ object DxOpeningAnimationOverlay {
             }
         }
 
-        var mediaPlayer: MediaPlayer? = null
+        val mediaPlayerRef = AtomicReference<MediaPlayer?>(null)
         var vibrator: Vibrator? = null
         var animator: ValueAnimator? = null
         var idleAnimator: ValueAnimator? = null
         var canvasView: ConstellationCanvasView? = null
-        var savedVolumeState: Pair<AudioManager, Int>? = null
+        val savedVolumeState = AtomicReference<SavedVolumeState?>(null)
         val cleanedUp = AtomicBoolean(false)
+
+        fun restoreSavedVolumeOnce() {
+            val saved = savedVolumeState.getAndSet(null) ?: return
+            try {
+                saved.audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, saved.previousVolume, 0)
+                if (saved.wasMuted && saved.previousVolume > 0) {
+                    saved.audioManager.adjustStreamVolume(
+                        AudioManager.STREAM_MUSIC,
+                        AudioManager.ADJUST_MUTE,
+                        0
+                    )
+                }
+            } catch (_: Throwable) {}
+        }
 
         fun stopHardwareAndResources() {
             if (!cleanedUp.compareAndSet(false, true)) return
@@ -190,19 +209,13 @@ object DxOpeningAnimationOverlay {
             try { vibrator?.cancel() } catch (_: Throwable) {}
             vibrator = null
             try {
-                mediaPlayer?.let { mp ->
+                mediaPlayerRef.getAndSet(null)?.let { mp ->
                     try { if (mp.isPlaying) mp.stop() } catch (_: Throwable) {}
                     try { mp.release() } catch (_: Throwable) {}
                 }
             } catch (_: Throwable) {}
-            mediaPlayer = null
 
-            savedVolumeState?.let { (am, prevVol) ->
-                try {
-                    am.setStreamVolume(AudioManager.STREAM_MUSIC, prevVol, 0)
-                } catch (_: Throwable) {}
-            }
-            savedVolumeState = null
+            restoreSavedVolumeOnce()
             try { canvasView?.releaseResources() } catch (_: Throwable) {}
             showingDialogRef = WeakReference(null)
         }
@@ -347,13 +360,17 @@ object DxOpeningAnimationOverlay {
             showingDialogRef = WeakReference(dialog)
             dialog.show()
 
-            if (cfg.isOpeningAnimSoundEnabled() || !forcePreview) {
-                val (mp, volBackup) = startForced50PctAudio(activity, featureManager)
-                mediaPlayer = mp
-                savedVolumeState = volBackup
+            if (shouldPlayAudio(cfg, forcePreview)) {
+                startForced20PctAudio(
+                    context = activity,
+                    featureManager = featureManager,
+                    mediaPlayerRef = mediaPlayerRef,
+                    savedVolumeState = savedVolumeState,
+                    onRestoreVolume = ::restoreSavedVolumeOnce
+                )
             }
 
-            if (cfg.isOpeningAnimHapticsEnabled() || !forcePreview) {
+            if (shouldPlayHaptics(cfg, forcePreview)) {
                 vibrator = startSyncedHaptics(activity)
             }
 
@@ -412,26 +429,49 @@ object DxOpeningAnimationOverlay {
         }
     }
 
-    private fun startForced50PctAudio(
+    private data class SavedVolumeState(
+        val audioManager: AudioManager,
+        val previousVolume: Int,
+        val wasMuted: Boolean
+    )
+
+    private fun startForced20PctAudio(
         context: Context,
-        featureManager: FeatureManager
-    ): Pair<MediaPlayer?, Pair<AudioManager, Int>?> {
-        var volBackup: Pair<AudioManager, Int>? = null
+        featureManager: FeatureManager,
+        mediaPlayerRef: AtomicReference<MediaPlayer?>,
+        savedVolumeState: AtomicReference<SavedVolumeState?>,
+        onRestoreVolume: () -> Unit
+    ) {
         var systemVolumeApplied = false
+        var unmuted = false
+        var amRef: AudioManager? = null
         try {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            amRef = am
             if (am != null) {
                 val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
                 val prevVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                val wasMuted = am.isStreamMute(AudioManager.STREAM_MUSIC)
                 val targetVol = computeTargetMediaVolume(maxVol)
                 if (maxVol > 0 && targetVol > 0) {
+                    if (wasMuted) {
+                        try {
+                            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+                            unmuted = true
+                        } catch (_: Throwable) {}
+                    }
                     am.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
-                    volBackup = am to prevVol
+                    savedVolumeState.set(SavedVolumeState(am, prevVol, wasMuted))
                     systemVolumeApplied = true
                 }
             }
         } catch (t: Throwable) {
-            DxLog.w(TAG, "STREAM_MUSIC 50% override skipped (DND/policy): ${t.message}")
+            if (unmuted) {
+                try {
+                    amRef?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
+                } catch (_: Throwable) {}
+            }
+            DxLog.w(TAG, "STREAM_MUSIC 20% override skipped (DND/policy): ${t.message}")
         }
 
         val mp = try {
@@ -453,21 +493,31 @@ object DxOpeningAnimationOverlay {
                     setDataSource(ByteArrayMediaDataSource(bytes))
                     setOnErrorListener { player, what, extra ->
                         DxLog.w(TAG, "Opening audio MediaPlayer error what=$what extra=$extra")
+                        mediaPlayerRef.compareAndSet(player, null)
                         try { player.release() } catch (_: Throwable) {}
+                        onRestoreVolume()
                         true
                     }
                     setOnCompletionListener { player ->
+                        mediaPlayerRef.compareAndSet(player, null)
                         try { player.release() } catch (_: Throwable) {}
+                        onRestoreVolume()
                     }
+                    mediaPlayerRef.set(this)
                     prepare()
                     start()
                 }
             }
         } catch (t: Throwable) {
+            mediaPlayerRef.getAndSet(null)?.let { failed ->
+                try { failed.release() } catch (_: Throwable) {}
+            }
             DxLog.w(TAG, "Opening audio playback skipped safely: ${t.message}")
             null
         }
-        return mp to volBackup
+        if (mp == null) {
+            onRestoreVolume()
+        }
     }
 
     private fun startSyncedHaptics(context: Context): Vibrator? {

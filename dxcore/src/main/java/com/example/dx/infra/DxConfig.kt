@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 
 interface ConfigStore {
     fun contains(key: String): Boolean = false
@@ -13,9 +15,95 @@ interface ConfigStore {
     fun putInt(key: String, value: Int)
     fun getString(key: String, defaultValue: String): String
     fun putString(key: String, value: String)
+    fun putBooleanSync(key: String, value: Boolean) = putBoolean(key, value)
+    fun allEntries(): Map<String, Any?> = emptyMap()
+    fun flushMirrorNow() {}
 }
 
-class SharedPrefsConfigStore(private val prefs: SharedPreferences) : ConfigStore {
+class ReadOnlyConfigStore(private val delegate: ConfigStore) : ConfigStore {
+    override fun contains(key: String): Boolean = delegate.contains(key)
+    override fun getBoolean(key: String, defaultValue: Boolean): Boolean = delegate.getBoolean(key, defaultValue)
+    override fun putBoolean(key: String, value: Boolean) = Unit
+    override fun putBooleanSync(key: String, value: Boolean) = Unit
+    override fun getInt(key: String, defaultValue: Int): Int = delegate.getInt(key, defaultValue)
+    override fun putInt(key: String, value: Int) = Unit
+    override fun getString(key: String, defaultValue: String): String = delegate.getString(key, defaultValue)
+    override fun putString(key: String, value: String) = Unit
+    override fun allEntries(): Map<String, Any?> = delegate.allEntries()
+    override fun flushMirrorNow() = Unit
+}
+
+class SharedPrefsConfigStore(
+    private val prefs: SharedPreferences,
+    private val mirrorFile: File? = null
+) : ConfigStore {
+    companion object {
+        private const val TAG = "DxConfigMirror"
+        private const val MIRROR_DEBOUNCE_MS = 1200L
+
+        internal fun readMirrorEntries(file: File): Map<String, Any>? {
+            if (!file.isFile || file.length() <= 2L) return null
+            return try {
+                val root = JSONObject(file.readText(Charsets.UTF_8))
+                val entries = root.optJSONObject("entries") ?: return null
+                val out = LinkedHashMap<String, Any>()
+                val keys = entries.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val entry = entries.optJSONObject(k) ?: continue
+                    when (entry.optString("t")) {
+                        "b" -> out[k] = entry.optBoolean("v", false)
+                        "i" -> out[k] = entry.optInt("v", 0)
+                        "s" -> out[k] = entry.optString("v", "")
+                    }
+                }
+                if (out.isEmpty()) null else out
+            } catch (t: Throwable) {
+                DxLog.w(TAG, "Failed parsing config mirror ${file.name}: ${t.message}")
+                null
+            }
+        }
+
+        internal fun writeMirrorAtomically(file: File, allMap: Map<String, Any?>): Boolean {
+            return try {
+                file.parentFile?.mkdirs()
+                val entries = JSONObject()
+                for ((k, v) in allMap) {
+                    when (v) {
+                        is Boolean -> entries.put(k, JSONObject().put("t", "b").put("v", v))
+                        is Int -> entries.put(k, JSONObject().put("t", "i").put("v", v))
+                        is String -> entries.put(k, JSONObject().put("t", "s").put("v", v))
+                    }
+                }
+                val root = JSONObject()
+                    .put("schema", DxConfig.SCHEMA_VERSION)
+                    .put("updatedAtMs", System.currentTimeMillis())
+                    .put("entries", entries)
+                val bytes = root.toString().toByteArray(Charsets.UTF_8)
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                FileOutputStream(tmp).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                    try { fos.fd.sync() } catch (_: Throwable) {}
+                }
+                if (!tmp.renameTo(file)) {
+                    file.delete()
+                    if (!tmp.renameTo(file)) {
+                        tmp.copyTo(file, overwrite = true)
+                        tmp.delete()
+                    }
+                }
+                true
+            } catch (t: Throwable) {
+                DxLog.w(TAG, "Failed writing config mirror ${file.name}: ${t.message}")
+                false
+            }
+        }
+    }
+
+    private val mirrorLock = Any()
+    @Volatile private var lastMirrorWriteMs: Long = 0L
+
     override fun contains(key: String): Boolean = prefs.contains(key)
 
     override fun getBoolean(key: String, defaultValue: Boolean): Boolean =
@@ -23,6 +111,16 @@ class SharedPrefsConfigStore(private val prefs: SharedPreferences) : ConfigStore
 
     override fun putBoolean(key: String, value: Boolean) {
         prefs.edit().putBoolean(key, value).apply()
+        maybeSyncMirror(immediate = key.startsWith("feature.") && key.endsWith(".enabled"))
+    }
+
+    override fun putBooleanSync(key: String, value: Boolean) {
+        try {
+            prefs.edit().putBoolean(key, value).commit()
+        } catch (_: Throwable) {
+            prefs.edit().putBoolean(key, value).apply()
+        }
+        maybeSyncMirror(immediate = true)
     }
 
     override fun getInt(key: String, defaultValue: Int): Int =
@@ -30,6 +128,7 @@ class SharedPrefsConfigStore(private val prefs: SharedPreferences) : ConfigStore
 
     override fun putInt(key: String, value: Int) {
         prefs.edit().putInt(key, value).apply()
+        maybeSyncMirror(immediate = false)
     }
 
     override fun getString(key: String, defaultValue: String): String =
@@ -37,10 +136,83 @@ class SharedPrefsConfigStore(private val prefs: SharedPreferences) : ConfigStore
 
     override fun putString(key: String, value: String) {
         prefs.edit().putString(key, value).apply()
+        maybeSyncMirror(immediate = false)
+    }
+
+    override fun allEntries(): Map<String, Any?> =
+        try { LinkedHashMap(prefs.all) } catch (_: Throwable) { emptyMap() }
+
+    override fun flushMirrorNow() {
+        maybeSyncMirror(immediate = true)
+    }
+
+    internal fun restoreFromMirrorIfPrefsWiped(): Int {
+        val file = mirrorFile ?: return 0
+        val currentAll = allEntries()
+        val prefsHasEnabledFeature = DxConfig.ALL_FEATURE_KEYS.any { k ->
+            currentAll["feature.$k.enabled"] == true
+        }
+        if (prefsHasEnabledFeature) {
+
+            if (!file.isFile) {
+                maybeSyncMirror(immediate = true)
+            }
+            return 0
+        }
+        val mirrored = readMirrorEntries(file) ?: return 0
+        val mirrorHasEnabledFeature = DxConfig.ALL_FEATURE_KEYS.any { k ->
+            mirrored["feature.$k.enabled"] == true
+        }
+        if (!mirrorHasEnabledFeature) return 0
+
+        val prefsFeatureKeyCount = DxConfig.ALL_FEATURE_KEYS.count { k ->
+            currentAll.containsKey("feature.$k.enabled")
+        }
+        val mirrorFeatureKeyCount = DxConfig.ALL_FEATURE_KEYS.count { k ->
+            mirrored.containsKey("feature.$k.enabled")
+        }
+        val prefsExplicitlyDisabledAll = prefsFeatureKeyCount > 0 &&
+            prefsFeatureKeyCount >= mirrorFeatureKeyCount &&
+            currentAll["meta.explicitUserDisableAll"] == true
+        if (prefsExplicitlyDisabledAll) return 0
+
+        var restored = 0
+        val editor = prefs.edit()
+        for ((k, v) in mirrored) {
+
+            val isFeatureFlag = k.startsWith("feature.") && k.endsWith(".enabled")
+            val shouldWrite = if (isFeatureFlag) {
+                val cur = currentAll[k]
+                (cur == null || cur == false) && v == true
+            } else {
+                !currentAll.containsKey(k)
+            }
+            if (!shouldWrite) continue
+            when (v) {
+                is Boolean -> { editor.putBoolean(k, v); restored++ }
+                is Int -> { editor.putInt(k, v); restored++ }
+                is String -> { editor.putString(k, v); restored++ }
+            }
+        }
+        if (restored > 0) {
+            try { editor.commit() } catch (_: Throwable) { editor.apply() }
+            DxLog.w(TAG, "Restored $restored config key(s) from atomic mirror ${file.name} after SharedPreferences loss")
+        }
+        return restored
+    }
+
+    private fun maybeSyncMirror(immediate: Boolean) {
+        val file = mirrorFile ?: return
+        val now = System.currentTimeMillis()
+        synchronized(mirrorLock) {
+            if (!immediate && (now - lastMirrorWriteMs) < MIRROR_DEBOUNCE_MS) return
+            lastMirrorWriteMs = now
+            writeMirrorAtomically(file, allEntries())
+        }
     }
 }
 
-class InMemoryConfigStore : ConfigStore {
+class InMemoryConfigStore(private val mirrorFile: File? = null) : ConfigStore {
     private val map = LinkedHashMap<String, Any>()
     override fun contains(key: String): Boolean = map.containsKey(key)
 
@@ -49,6 +221,14 @@ class InMemoryConfigStore : ConfigStore {
 
     override fun putBoolean(key: String, value: Boolean) {
         map[key] = value
+        if (mirrorFile != null && key.startsWith("feature.") && key.endsWith(".enabled")) {
+            SharedPrefsConfigStore.writeMirrorAtomically(mirrorFile, map)
+        }
+    }
+
+    override fun putBooleanSync(key: String, value: Boolean) {
+        map[key] = value
+        mirrorFile?.let { SharedPrefsConfigStore.writeMirrorAtomically(it, map) }
     }
 
     override fun getInt(key: String, defaultValue: Int): Int =
@@ -63,6 +243,35 @@ class InMemoryConfigStore : ConfigStore {
 
     override fun putString(key: String, value: String) {
         map[key] = value
+    }
+
+    override fun allEntries(): Map<String, Any?> = LinkedHashMap(map)
+
+    override fun flushMirrorNow() {
+        mirrorFile?.let { SharedPrefsConfigStore.writeMirrorAtomically(it, map) }
+    }
+
+    fun restoreFromMirrorIfEmpty(): Int {
+        val file = mirrorFile ?: return 0
+        val hasEnabled = DxConfig.ALL_FEATURE_KEYS.any { map["feature.$it.enabled"] == true }
+        if (hasEnabled) return 0
+        val mirrored = SharedPrefsConfigStore.readMirrorEntries(file) ?: return 0
+        if (DxConfig.ALL_FEATURE_KEYS.none { mirrored["feature.$it.enabled"] == true }) return 0
+        var restored = 0
+        for ((k, v) in mirrored) {
+            val isFeatureFlag = k.startsWith("feature.") && k.endsWith(".enabled")
+            val shouldWrite = if (isFeatureFlag) {
+                val cur = map[k]
+                (cur == null || cur == false) && v == true
+            } else {
+                !map.containsKey(k)
+            }
+            if (shouldWrite) {
+                map[k] = v
+                restored++
+            }
+        }
+        return restored
     }
 }
 
@@ -262,12 +471,22 @@ class DxConfig(private val store: ConfigStore) {
         const val SEND_ANIM_POP_BOUNCE = "pop_bounce"
         const val SEND_ANIM_FLY_UP = "fly_up"
 
+        const val HOME_FILTER_ALL = "all"
+        const val HOME_FILTER_GROUP = "group"
+        const val HOME_FILTER_FRIEND = "friend"
+        const val HOME_FILTER_OFFICIAL = "official"
+        const val HOME_FILTER_UNREAD = "unread"
+
+        const val APP_MSG_CARD_NATIVE = "native"
+        const val APP_MSG_CARD_FROSTED = "frosted"
+
+        const val CONFIG_MIRROR_FILE_NAME = "dx_config_mirror.json"
         const val DEFAULT_WALLPAPER_BLUR_LEVEL = 25
 
         fun wallpaperBlurRadiusDp(level: Int): Float {
             val clamped = level.coerceIn(0, 100)
             if (clamped <= 0) return 0f
-            return 0.6f + (clamped / 100f) * 23.4f
+            return (0.4 + 23.6 * Math.pow(clamped / 100.0, 1.8)).toFloat()
         }
 
         val ALL_FEATURE_KEYS: List<String> = listOf(
@@ -289,9 +508,19 @@ class DxConfig(private val store: ConfigStore) {
             "no_hotpatch"
         )
 
-        fun fromContext(context: Context): DxConfig {
+        fun fromContext(context: Context, readOnly: Boolean = false): DxConfig {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val cfg = DxConfig(SharedPrefsConfigStore(prefs))
+            if (readOnly) {
+                return DxConfig(ReadOnlyConfigStore(SharedPrefsConfigStore(prefs, mirrorFile = null)))
+            }
+            val mirrorFile = try {
+                File(FeatureState.resolveBaseDir(context), CONFIG_MIRROR_FILE_NAME)
+            } catch (_: Throwable) {
+                null
+            }
+            val backingStore = SharedPrefsConfigStore(prefs, mirrorFile = mirrorFile)
+            backingStore.restoreFromMirrorIfPrefsWiped()
+            val cfg = DxConfig(backingStore)
             cfg.ensureSchemaInitialized()
             return cfg
         }
@@ -306,15 +535,22 @@ class DxConfig(private val store: ConfigStore) {
         if (store.getBoolean("feature.biz_no_ad.enabled", false) &&
             !store.contains("feature.sns_no_ad.enabled")
         ) {
-            store.putBoolean("feature.sns_no_ad.enabled", true)
+            store.putBooleanSync("feature.sns_no_ad.enabled", true)
         }
     }
 
     fun isFeatureEnabled(featureKey: String): Boolean =
         store.getBoolean("feature.$featureKey.enabled", false)
 
+    fun hasExplicitFeatureChoice(featureKey: String): Boolean =
+        store.contains("feature.$featureKey.enabled")
+
     fun setFeatureEnabled(featureKey: String, enabled: Boolean) {
-        store.putBoolean("feature.$featureKey.enabled", enabled)
+        store.putBooleanSync("feature.$featureKey.enabled", enabled)
+    }
+
+    fun flushMirrorNow() {
+        store.flushMirrorNow()
     }
 
     fun isAntiRevokeGrayTipEnabled(): Boolean =
@@ -719,6 +955,143 @@ class DxConfig(private val store: ConfigStore) {
     fun getFontScalePct(): Int = store.getInt("ui.fontScalePct", 100).coerceIn(80, 130)
     fun setFontScalePct(pct: Int) = store.putInt("ui.fontScalePct", pct.coerceIn(80, 130))
     fun fontScaleFactor(): Float = getFontScalePct() / 100f
+
+    fun isChatTextColorSelfEnabled(): Boolean =
+        store.getBoolean("ui.chat.textColorSelfEnabled", false)
+
+    fun setChatTextColorSelfEnabled(enabled: Boolean) {
+        store.putBoolean("ui.chat.textColorSelfEnabled", enabled)
+    }
+
+    fun getChatTextColorSelf(): Int {
+        val raw = store.getInt("ui.chat.textColorSelf", 0xFF14161B.toInt())
+        return (raw and 0x00FFFFFF) or (0xFF shl 24)
+    }
+
+    fun setChatTextColorSelf(argb: Int) {
+        store.putInt("ui.chat.textColorSelf", (argb and 0x00FFFFFF) or (0xFF shl 24))
+    }
+
+    fun isChatTextColorOtherEnabled(): Boolean =
+        store.getBoolean("ui.chat.textColorOtherEnabled", false)
+
+    fun setChatTextColorOtherEnabled(enabled: Boolean) {
+        store.putBoolean("ui.chat.textColorOtherEnabled", enabled)
+    }
+
+    fun getChatTextColorOther(): Int {
+        val raw = store.getInt("ui.chat.textColorOther", 0xFF14161B.toInt())
+        return (raw and 0x00FFFFFF) or (0xFF shl 24)
+    }
+
+    fun setChatTextColorOther(argb: Int) {
+        store.putInt("ui.chat.textColorOther", (argb and 0x00FFFFFF) or (0xFF shl 24))
+    }
+
+    fun isHomeFilterBarEnabled(): Boolean =
+        store.getBoolean("ui.homeFilterBar", true)
+
+    fun setHomeFilterBarEnabled(enabled: Boolean) {
+        store.putBoolean("ui.homeFilterBar", enabled)
+    }
+
+    fun getHomeFilterActiveTab(): String {
+        val raw = store.getString("ui.homeFilterActiveTab", HOME_FILTER_ALL)
+        return when (raw) {
+            HOME_FILTER_GROUP, HOME_FILTER_FRIEND, HOME_FILTER_OFFICIAL, HOME_FILTER_UNREAD -> raw
+            else -> HOME_FILTER_ALL
+        }
+    }
+
+    fun setHomeFilterActiveTab(tab: String) {
+        val norm = when (tab) {
+            HOME_FILTER_GROUP, HOME_FILTER_FRIEND, HOME_FILTER_OFFICIAL, HOME_FILTER_UNREAD -> tab
+            else -> HOME_FILTER_ALL
+        }
+        store.putString("ui.homeFilterActiveTab", norm)
+    }
+
+    fun getThemeDefaultChatTextColorSelf(): Int =
+        store.getInt("theme.defaultChatTextColorSelf", 0)
+
+    fun setThemeDefaultChatTextColorSelf(color: Int) {
+        store.putInt("theme.defaultChatTextColorSelf", color)
+    }
+
+    fun getThemeDefaultChatTextColorOther(): Int =
+        store.getInt("theme.defaultChatTextColorOther", 0)
+
+    fun setThemeDefaultChatTextColorOther(color: Int) {
+        store.putInt("theme.defaultChatTextColorOther", color)
+    }
+
+    fun getAppMsgCardStyle(): String {
+        val raw = store.getString("ui.appMsgCardStyle", APP_MSG_CARD_NATIVE)
+        return if (raw == APP_MSG_CARD_FROSTED) APP_MSG_CARD_FROSTED else APP_MSG_CARD_NATIVE
+    }
+
+    fun setAppMsgCardStyle(style: String) {
+        store.putString(
+            "ui.appMsgCardStyle",
+            if (style == APP_MSG_CARD_FROSTED) APP_MSG_CARD_FROSTED else APP_MSG_CARD_NATIVE
+        )
+    }
+
+    fun getRedPacketBgHex(): String =
+        store.getString("theme.redPacketBgHex", "")
+
+    fun setRedPacketBgHex(hex: String) {
+        store.putString("theme.redPacketBgHex", hex.trim())
+    }
+
+    fun getRedPacketOpenedBgHex(): String =
+        store.getString("theme.redPacketOpenedBgHex", "")
+
+    fun setRedPacketOpenedBgHex(hex: String) {
+        store.putString("theme.redPacketOpenedBgHex", hex.trim())
+    }
+
+    fun getRedPacketBorderHex(): String =
+        store.getString("theme.redPacketBorderHex", "")
+
+    fun setRedPacketBorderHex(hex: String) {
+        store.putString("theme.redPacketBorderHex", hex.trim())
+    }
+
+    fun getRedPacketWatermarkIconKey(): String =
+        store.getString("theme.redPacketWatermarkIconKey", "")
+
+    fun setRedPacketWatermarkIconKey(key: String) {
+        store.putString("theme.redPacketWatermarkIconKey", key.trim())
+    }
+
+    fun isMeAvatarCentered(): Boolean =
+        store.getBoolean("ui.me.avatarCentered", false)
+
+    fun setMeAvatarCentered(enabled: Boolean) {
+        store.putBoolean("ui.me.avatarCentered", enabled)
+    }
+
+    fun isDockAutoFadeEnabled(): Boolean =
+        store.getBoolean("ui.dock.autoFadeEnabled", false)
+
+    fun setDockAutoFadeEnabled(enabled: Boolean) {
+        store.putBoolean("ui.dock.autoFadeEnabled", enabled)
+    }
+
+    fun getDockAutoFadeDelaySec(): Int =
+        store.getInt("ui.dock.autoFadeDelaySec", 4).coerceIn(1, 30)
+
+    fun setDockAutoFadeDelaySec(sec: Int) {
+        store.putInt("ui.dock.autoFadeDelaySec", sec.coerceIn(1, 30))
+    }
+
+    fun getDockAutoFadeAlphaPct(): Int =
+        store.getInt("ui.dock.autoFadeAlphaPct", 22).coerceIn(0, 80)
+
+    fun setDockAutoFadeAlphaPct(pct: Int) {
+        store.putInt("ui.dock.autoFadeAlphaPct", pct.coerceIn(0, 80))
+    }
 
     fun getBubbleAnimSpeedPct(): Int = store.getInt("ui.anim.bubbleSpeedPct", 100).coerceIn(40, 250)
     fun setBubbleAnimSpeedPct(pct: Int) = store.putInt("ui.anim.bubbleSpeedPct", pct.coerceIn(40, 250))
@@ -1139,10 +1512,46 @@ class DxConfig(private val store: ConfigStore) {
     }
 
     fun hasAnyTabPurifyHidden(): Boolean =
-        getHiddenDiscoverItems().isNotEmpty() || getHiddenMeItems().isNotEmpty()
+        getHiddenDiscoverItems().isNotEmpty() ||
+            getHiddenMeItems().isNotEmpty() ||
+            isHideContactsTabEnabled() ||
+            isHideDiscoverTabEnabled() ||
+            isHideMeTabEnabled()
 
     fun getTabPurifyHiddenCount(): Int =
-        getHiddenDiscoverItems().size + getHiddenMeItems().size
+        getHiddenDiscoverItems().size +
+            getHiddenMeItems().size +
+            (if (isHideContactsTabEnabled()) 1 else 0) +
+            (if (isHideDiscoverTabEnabled()) 1 else 0) +
+            (if (isHideMeTabEnabled()) 1 else 0)
+
+    fun isHideContactsTabEnabled(): Boolean =
+        store.getBoolean("purify.tab.hideContacts", false)
+
+    fun setHideContactsTabEnabled(enabled: Boolean) {
+        store.putBoolean("purify.tab.hideContacts", enabled)
+    }
+
+    fun isHideDiscoverTabEnabled(): Boolean =
+        store.getBoolean("purify.tab.hideDiscover", false)
+
+    fun setHideDiscoverTabEnabled(enabled: Boolean) {
+        store.putBoolean("purify.tab.hideDiscover", enabled)
+    }
+
+    fun isHideMeTabEnabled(): Boolean =
+        store.getBoolean("purify.tab.hideMe", false)
+
+    fun setHideMeTabEnabled(enabled: Boolean) {
+        store.putBoolean("purify.tab.hideMe", enabled)
+    }
+
+    fun isDiscoverDirectMomentsEnabled(): Boolean =
+        store.getBoolean("purify.discoverDirectMoments", false)
+
+    fun setDiscoverDirectMomentsEnabled(enabled: Boolean) {
+        store.putBoolean("purify.discoverDirectMoments", enabled)
+    }
 
     fun isMeHubEnabled(): Boolean = store.getBoolean("me_hub_enabled", false)
     fun setMeHubEnabled(enabled: Boolean) = store.putBoolean("me_hub_enabled", enabled)
@@ -1276,6 +1685,9 @@ class DxConfig(private val store: ConfigStore) {
         setDockHeightDp(60)
         setDockScalePct(100)
         setDockWidthPct(92)
+        setDockAutoFadeEnabled(false)
+        setDockAutoFadeDelaySec(4)
+        setDockAutoFadeAlphaPct(22)
     }
 
     fun getLastWeatherAlertShownMs(): Long =
@@ -1434,8 +1846,26 @@ class DxConfig(private val store: ConfigStore) {
             .put("dotLineStroke", getDotLineStrokeLevel())
             .put("dotLineCanvasGrid", isDotLineCanvasGridEnabled())
             .put("privacyBlur", isPrivacyBlurEnabled())
+            .put("homeFilterBar", isHomeFilterBarEnabled())
+            .put("appMsgCardStyle", getAppMsgCardStyle())
+            .put("redPacketCardStyle", getRedPacketCardStyle())
+            .put("uiScalePct", getUiScalePct())
+            .put("fontScalePct", getFontScalePct())
+            .put("meAvatarCentered", isMeAvatarCentered())
+            .put("chatTextColorSelfEnabled", isChatTextColorSelfEnabled())
+            .put("chatTextColorSelf", String.format("#%06X", getChatTextColorSelf() and 0x00FFFFFF))
+            .put("chatTextColorOtherEnabled", isChatTextColorOtherEnabled())
+            .put("chatTextColorOther", String.format("#%06X", getChatTextColorOther() and 0x00FFFFFF))
+            .put("dockAutoFadeEnabled", isDockAutoFadeEnabled())
+            .put("dockAutoFadeDelaySec", getDockAutoFadeDelaySec())
+            .put("dockAutoFadeAlphaPct", getDockAutoFadeAlphaPct())
+            .put("activeThemePackId", getActiveThemePackId())
             .put("hiddenDiscoverItems", JSONArray(getHiddenDiscoverItems().sorted()))
             .put("hiddenMeItems", JSONArray(getHiddenMeItems().sorted()))
+            .put("hideContactsTab", isHideContactsTabEnabled())
+            .put("hideDiscoverTab", isHideDiscoverTabEnabled())
+            .put("hideMeTab", isHideMeTabEnabled())
+            .put("discoverDirectMoments", isDiscoverDirectMomentsEnabled())
             .put("meHubEnabled", isMeHubEnabled())
             .put("features", featuresObj)
             .put(

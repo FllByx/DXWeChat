@@ -323,14 +323,36 @@ internal class MinusOneFlipCardView(
     initialCashflowMode: Boolean,
     private val onModeChanged: (Boolean) -> Unit,
     private val onRequestWeatherRefresh: () -> Unit,
-    private val onRequestCashflowRefresh: () -> Unit
+    private val onRequestCashflowRefresh: () -> Unit,
+    cardRadiusDp: Int = 18,
+    cardOpacityPct: Int = 100,
+    strokeLevel: Int = 1,
+    private val uiScale: Float = 1.0f
 ) : FrameLayout(context) {
 
     private val dp = resources.displayMetrics.density
-    private val cardRadiusPx = 18f * dp
-    private val cardBgColor = scheme.cardSurface
-    private val borderStrokeColor = withAlpha(scheme.outlineVariant, if (scheme.isDark) 0xA8 else 0xC8)
-    private val borderStrokePx = max(1, (1.0f * dp).toInt())
+    private val safeScale = uiScale.coerceIn(0.80f, 1.25f)
+    private val cardRadiusPx = cardRadiusDp.coerceIn(0, 36) * dp
+    private val cardBgColor = withAlpha(
+        scheme.cardSurface,
+        ((cardOpacityPct.coerceIn(0, 100) * 255) / 100).coerceIn(0, 255)
+    )
+    private val borderStrokeColor = withAlpha(
+        scheme.outlineVariant,
+        when (strokeLevel.coerceIn(0, 2)) {
+            0 -> if (scheme.isDark) 0x48 else 0x58
+            2 -> if (scheme.isDark) 0xD2 else 0xE6
+            else -> if (scheme.isDark) 0xA8 else 0xC8
+        }
+    )
+    private val borderStrokePx = max(
+        1,
+        (when (strokeLevel.coerceIn(0, 2)) {
+            0 -> 0.7f
+            2 -> 1.35f
+            else -> 1.0f
+        } * dp).toInt()
+    )
     private val incomeColor = if (scheme.isDark) 0xFF4ADE80.toInt() else 0xFF15803D.toInt()
     private val alertAmber = if (scheme.isDark) 0xFFFBBF24.toInt() else 0xFFD97706.toInt()
     private val alertCoral = if (scheme.isDark) 0xFFFB7185.toInt() else 0xFFE11D48.toInt()
@@ -717,7 +739,7 @@ internal class MinusOneFlipCardView(
         })
         topBar.addView(TextView(context).apply {
             tag = "w_loc"
-            textSize = 11.5f
+            textSize = 11.5f * safeScale
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(scheme.onSurfaceVariant)
             maxLines = 1
@@ -737,7 +759,7 @@ internal class MinusOneFlipCardView(
         }
         kpiRow.addView(DotLineNumberFlowView(context).apply {
             tag = "w_temp"
-            configure(textSizeSp = 27f, textColor = scheme.onSurface, bold = true)
+            configure(textSizeSp = 27f * safeScale, textColor = scheme.onSurface, bold = true)
             setFormattedText("--°", animate = false)
             layoutParams = LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
                 marginEnd = (8f * dp).toInt()
@@ -820,7 +842,7 @@ internal class MinusOneFlipCardView(
         })
         topBar.addView(TextView(context).apply {
             tag = "c_count"
-            textSize = 11.5f
+            textSize = 11.5f * safeScale
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(scheme.onSurfaceVariant)
             maxLines = 1
@@ -914,7 +936,7 @@ internal class MinusOneFlipCardView(
     private fun makeSwitchPill(label: String, onClick: () -> Unit): TextView =
         TextView(context).apply {
             text = label
-            textSize = 10.5f
+            textSize = 10.5f * safeScale
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(scheme.onSurface)
             includeFontPadding = false

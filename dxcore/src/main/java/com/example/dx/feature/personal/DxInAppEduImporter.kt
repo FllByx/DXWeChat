@@ -2,13 +2,12 @@ package com.example.dx.feature.personal
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Intent
-import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.net.http.SslError
 import android.os.Handler
 import android.os.Looper
@@ -33,8 +32,13 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.example.dx.DxRuntimeBootstrap
+import com.example.dx.feature.globalBg.GlobalBgFeature
 import com.example.dx.feature.globalBg.MaterialMonetPalette
+import com.example.dx.feature.globalBg.MaterialMonetScheme
 import com.example.dx.infra.DxConfig
+import com.example.dx.infra.DxConstants
+import com.example.dx.infra.DxFontManager
+import com.example.dx.infra.DxHostBaseSdk
 import com.example.dx.infra.DxLog
 import com.example.dx.ui.panel.MiuiPalette
 import com.example.dx.ui.panel.MiuiWidgets
@@ -92,17 +96,31 @@ object DxInAppEduImporter {
     @Volatile private var lastWorkingShiGuangBase: String = SHIGUANG_BASES.first()
     @Volatile private var lastWorkingEduDockBase: String = EDUDOCK_BASES.first()
 
+    private fun resolveCompanionEduImportIntent(activity: Activity): Intent? {
+        val pm = activity.packageManager
+        val candidatePackages = listOf(DxConstants.MODULE_PACKAGE, "io.github.fllbyx.dxwechat").distinct()
+        for (pkg in candidatePackages) {
+            val actions = listOf("$pkg.ACTION_EDU_IMPORT", "io.github.fllbyx.dxwechat.ACTION_EDU_IMPORT").distinct()
+            for (action in actions) {
+                try {
+                    val intent = Intent(action).apply {
+                        setPackage(pkg)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    if (pm.resolveActivity(intent, 0) != null) {
+                        return intent
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return null
+    }
+
     fun isZygiskStandaloneRuntime(activity: Activity): Boolean {
         val fw = DxRuntimeBootstrap.activeFrameworkLabel
         if (fw.contains("Zygisk", ignoreCase = true)) return true
-        return try {
-            val probe = Intent("com.example.dx.opensource.ACTION_EDU_IMPORT").apply {
-                setPackage("com.example.dx.opensource")
-            }
-            activity.packageManager.resolveActivity(probe, 0) == null
-        } catch (_: Throwable) {
-            true
-        }
+        return resolveCompanionEduImportIntent(activity) == null
     }
 
     fun launchEduImport(
@@ -115,11 +133,8 @@ object DxInAppEduImporter {
             return
         }
         try {
-            val intent = Intent("com.example.dx.opensource.ACTION_EDU_IMPORT").apply {
-                setPackage("com.example.dx.opensource")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            if (activity.packageManager.resolveActivity(intent, 0) != null) {
+            val intent = resolveCompanionEduImportIntent(activity)
+            if (intent != null) {
                 activity.startActivity(intent)
                 return
             }
@@ -128,13 +143,369 @@ object DxInAppEduImporter {
         show(activity, onImported)
     }
 
+    private fun canShowDialog(activity: Activity): Boolean =
+        !activity.isFinishing && !activity.isDestroyed && activity.window?.decorView?.windowToken != null
+
+    private fun safeShowDialog(activity: Activity, dialog: Dialog): Boolean {
+        if (!canShowDialog(activity)) return false
+        return try {
+            dialog.show()
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun buildThemedModal(
+        activity: Activity,
+        scheme: MaterialMonetScheme,
+        cfg: DxConfig,
+        title: String,
+        subtitle: String = ""
+    ): Pair<Dialog, LinearLayout> {
+        val dp = activity.resources.displayMetrics.density
+        val dpPx = { v: Int -> (v * dp + 0.5f).toInt() }
+        val strokeColor = DxUnifiedCardKit.resolveDotLineStrokeColor(scheme, cfg)
+        val strokePx = DxUnifiedCardKit.resolveDotLineStrokePx(dp, cfg)
+        val dialog = Dialog(activity)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.setCanceledOnTouchOutside(true)
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = DxUnifiedCardKit.roundBg(scheme.cardSurface, dpPx(24).toFloat(), strokeColor, strokePx)
+            setPadding(dpPx(18), dpPx(18), dpPx(18), dpPx(16))
+        }
+
+        val titleLine = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleLine.addView(View(activity).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(scheme.primary)
+            }
+            layoutParams = LinearLayout.LayoutParams(dpPx(6), dpPx(6)).apply { marginEnd = dpPx(8) }
+        })
+        titleLine.addView(TextView(activity).apply {
+            text = title
+            textSize = 16.5f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(scheme.onSurface)
+            includeFontPadding = false
+        })
+        root.addView(titleLine)
+        if (subtitle.isNotBlank()) {
+            root.addView(TextView(activity).apply {
+                text = subtitle
+                textSize = 12.5f
+                setTextColor(scheme.onSurfaceVariant)
+                setLineSpacing(dp * 2f, 1f)
+                setPadding(dpPx(14), dpPx(6), 0, dpPx(10))
+            })
+        } else {
+            root.addView(View(activity).apply {
+                layoutParams = LinearLayout.LayoutParams(1, dpPx(10))
+            })
+        }
+
+        dialog.setContentView(root)
+        dialog.setOnShowListener {
+            DxFontManager.applyToViewTree(root)
+        }
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setDimAmount(0.44f)
+            val dm = activity.resources.displayMetrics
+            val targetW = kotlin.math.min((dm.widthPixels * 0.90f).toInt(), (410f * dp).toInt())
+            setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setGravity(Gravity.CENTER)
+        }
+        return dialog to root
+    }
+
+    private fun showDotLineAlert(
+        activity: Activity,
+        scheme: MaterialMonetScheme,
+        palette: MiuiPalette,
+        cfg: DxConfig,
+        title: String,
+        content: String,
+        confirmText: String,
+        onResult: (Boolean) -> Unit
+    ) {
+        if (!canShowDialog(activity)) {
+            onResult(false)
+            return
+        }
+        val dp = activity.resources.displayMetrics.density
+        val dpPx = { v: Int -> (v * dp + 0.5f).toInt() }
+        val (dialog, root) = buildThemedModal(activity, scheme, cfg, title.ifBlank { "提示" }, content)
+        var resolved = false
+        fun finishWith(value: Boolean) {
+            if (resolved) return
+            resolved = true
+            onResult(value)
+        }
+        val btnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dpPx(8)
+            }
+        }
+        btnRow.addView(TextView(activity).apply {
+            text = "取消"
+            textSize = 13.5f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(palette.textPrimary)
+            setPadding(dpPx(14), dpPx(10), dpPx(14), dpPx(10))
+            background = MiuiWidgets.roundedBg(palette.secondaryBtnBg, dpPx(999).toFloat(), palette.divider, dpPx(1))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dpPx(8)
+            }
+            setOnClickListener {
+                dialog.dismiss()
+                finishWith(false)
+            }
+        })
+        btnRow.addView(TextView(activity).apply {
+            text = confirmText.ifBlank { "确定" }
+            textSize = 13.5f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(palette.onPrimary)
+            setPadding(dpPx(14), dpPx(10), dpPx(14), dpPx(10))
+            background = MiuiWidgets.rippleRoundedBg(palette.primary, palette.ripple, dpPx(999).toFloat())
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                dialog.dismiss()
+                finishWith(true)
+            }
+        })
+        root.addView(btnRow)
+        dialog.setOnCancelListener { finishWith(false) }
+        dialog.setOnDismissListener { finishWith(false) }
+        if (!safeShowDialog(activity, dialog)) {
+            finishWith(false)
+        }
+    }
+
+    private fun showDotLinePrompt(
+        activity: Activity,
+        scheme: MaterialMonetScheme,
+        palette: MiuiPalette,
+        cfg: DxConfig,
+        title: String,
+        tip: String,
+        defaultText: String,
+        onResult: (String?) -> Unit
+    ) {
+        if (!canShowDialog(activity)) {
+            onResult(null)
+            return
+        }
+        val dp = activity.resources.displayMetrics.density
+        val dpPx = { v: Int -> (v * dp + 0.5f).toInt() }
+        val (dialog, root) = buildThemedModal(activity, scheme, cfg, title.ifBlank { "请输入" }, tip)
+        var resolved = false
+        fun finishWith(value: String?) {
+            if (resolved) return
+            resolved = true
+            onResult(value)
+        }
+        val et = EditText(activity).apply {
+            setText(defaultText)
+            hint = tip.ifBlank { "请输入内容" }
+            textSize = 13.5f
+            setTextColor(palette.textPrimary)
+            setHintTextColor(palette.textSecondary)
+            setPadding(dpPx(13), dpPx(10), dpPx(13), dpPx(10))
+            background = MiuiWidgets.roundedBg(palette.secondaryBtnBg, dpPx(14).toFloat(), palette.divider, dpPx(1))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dpPx(12)
+            }
+        }
+        root.addView(et)
+
+        val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        btnRow.addView(TextView(activity).apply {
+            text = "取消"
+            textSize = 13.5f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(palette.textPrimary)
+            setPadding(dpPx(14), dpPx(10), dpPx(14), dpPx(10))
+            background = MiuiWidgets.roundedBg(palette.secondaryBtnBg, dpPx(999).toFloat(), palette.divider, dpPx(1))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dpPx(8)
+            }
+            setOnClickListener {
+                dialog.dismiss()
+                finishWith(null)
+            }
+        })
+        btnRow.addView(TextView(activity).apply {
+            text = "确定"
+            textSize = 13.5f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(palette.onPrimary)
+            setPadding(dpPx(14), dpPx(10), dpPx(14), dpPx(10))
+            background = MiuiWidgets.rippleRoundedBg(palette.primary, palette.ripple, dpPx(999).toFloat())
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                val txt = et.text?.toString().orEmpty()
+                dialog.dismiss()
+                finishWith(txt)
+            }
+        })
+        root.addView(btnRow)
+        dialog.setOnCancelListener { finishWith(null) }
+        dialog.setOnDismissListener { finishWith(null) }
+        if (!safeShowDialog(activity, dialog)) {
+            finishWith(null)
+        }
+    }
+
+    private fun showDotLineSingleChoice(
+        activity: Activity,
+        scheme: MaterialMonetScheme,
+        palette: MiuiPalette,
+        cfg: DxConfig,
+        title: String,
+        items: Array<String>,
+        defaultIdx: Int,
+        immediateSelect: Boolean,
+        onResult: (Int?) -> Unit
+    ) {
+        if (!canShowDialog(activity) || items.isEmpty()) {
+            onResult(null)
+            return
+        }
+        val dp = activity.resources.displayMetrics.density
+        val dpPx = { v: Int -> (v * dp + 0.5f).toInt() }
+        val strokeColor = DxUnifiedCardKit.resolveDotLineStrokeColor(scheme, cfg)
+        val strokePx = DxUnifiedCardKit.resolveDotLineStrokePx(dp, cfg)
+        val (dialog, root) = buildThemedModal(activity, scheme, cfg, title.ifBlank { "请选择" })
+        var chosen = defaultIdx.coerceIn(0, items.lastIndex)
+        var resolved = false
+        fun finishWith(value: Int?) {
+            if (resolved) return
+            resolved = true
+            onResult(value)
+        }
+
+        val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val maxListH = (activity.resources.displayMetrics.heightPixels * 0.48f).toInt()
+        val scroll = ScrollView(activity).apply {
+            isVerticalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                if (items.size > 5) maxListH else ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dpPx(10) }
+            addView(listBox)
+        }
+
+        fun renderItems() {
+            listBox.removeAllViews()
+            items.forEachIndexed { idx, label ->
+                val selected = !immediateSelect && idx == chosen
+                val row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dpPx(12), dpPx(11), dpPx(12), dpPx(11))
+                    background = DxUnifiedCardKit.roundBg(
+                        if (selected) scheme.primaryContainer else DxUnifiedCardKit.withAlpha(scheme.searchPillSurface, if (scheme.isDark) 0x98 else 0xC4),
+                        dpPx(14).toFloat(),
+                        if (selected) scheme.primary else DxUnifiedCardKit.withAlpha(strokeColor, 0x95),
+                        strokePx
+                    )
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dpPx(7)
+                    }
+                    setOnClickListener {
+                        chosen = idx
+                        if (immediateSelect) {
+                            dialog.dismiss()
+                            finishWith(idx)
+                        } else {
+                            renderItems()
+                        }
+                    }
+                }
+                row.addView(TextView(activity).apply {
+                    text = label
+                    textSize = 13.2f
+                    setTypeface(if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT)
+                    setTextColor(if (selected) scheme.onPrimaryContainer else scheme.onSurface)
+                    setLineSpacing(dp * 1.5f, 1f)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                if (!immediateSelect) {
+                    row.addView(TextView(activity).apply {
+                        text = if (selected) "✓" else "○"
+                        textSize = 14f
+                        setTypeface(Typeface.DEFAULT_BOLD)
+                        setTextColor(if (selected) scheme.primary else scheme.onSurfaceVariant)
+                        setPadding(dpPx(8), 0, 0, 0)
+                    })
+                }
+                listBox.addView(row)
+            }
+        }
+        renderItems()
+        root.addView(scroll)
+
+        val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        btnRow.addView(TextView(activity).apply {
+            text = "取消"
+            textSize = 13.5f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(palette.textPrimary)
+            setPadding(dpPx(14), dpPx(10), dpPx(14), dpPx(10))
+            background = MiuiWidgets.roundedBg(palette.secondaryBtnBg, dpPx(999).toFloat(), palette.divider, dpPx(1))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (!immediateSelect) marginEnd = dpPx(8)
+            }
+            setOnClickListener {
+                dialog.dismiss()
+                finishWith(null)
+            }
+        })
+        if (!immediateSelect) {
+            btnRow.addView(TextView(activity).apply {
+                text = "确定"
+                textSize = 13.5f
+                setTypeface(Typeface.DEFAULT_BOLD)
+                gravity = Gravity.CENTER
+                setTextColor(palette.onPrimary)
+                setPadding(dpPx(14), dpPx(10), dpPx(14), dpPx(10))
+                background = MiuiWidgets.rippleRoundedBg(palette.primary, palette.ripple, dpPx(999).toFloat())
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    dialog.dismiss()
+                    finishWith(chosen)
+                }
+            })
+        }
+        root.addView(btnRow)
+        dialog.setOnCancelListener { finishWith(null) }
+        dialog.setOnDismissListener { finishWith(null) }
+        if (!safeShowDialog(activity, dialog)) {
+            finishWith(null)
+        }
+    }
+
     fun show(activity: Activity, onImported: () -> Unit) {
+        if (!canShowDialog(activity)) return
         val cfg = DxConfig.fromContext(activity)
-        val sysNight = (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        val isDark = when (cfg.getGlobalBgMonetMode()) {
-            DxConfig.MONET_MODE_DARK -> true
-            DxConfig.MONET_MODE_LIGHT -> false
-            else -> sysNight
+        val isDark = try {
+            GlobalBgFeature.isEffectiveDarkMode(activity, cfg)
+        } catch (_: Throwable) {
+            DxHostBaseSdk.isEffectiveDarkMode(activity)
         }
         val scheme = MaterialMonetPalette.resolve(activity, cfg.getDotLineAccent(), isDark, cfg.getDotLineCustomAccentRgb())
         val palette = MiuiPalette.fromMonet(scheme)
@@ -381,80 +752,43 @@ object DxInAppEduImporter {
                 @JavascriptInterface
                 fun showAlert(cbId: Int, title: String, content: String, confirmText: String) {
                     mainHandler.post {
-                        if (activity.isFinishing || activity.isDestroyed) {
-                            resolveJsPromise(cbId, true, "false")
-                            return@post
+                        showDotLineAlert(activity, scheme, palette, cfg, title, content, confirmText) { ok ->
+                            resolveJsPromise(cbId, true, if (ok) "true" else "false")
                         }
-                        AlertDialog.Builder(activity)
-                            .setTitle(title.ifBlank { "提示" })
-                            .setMessage(content)
-                            .setPositiveButton(confirmText.ifBlank { "确定" }) { _, _ ->
-                                resolveJsPromise(cbId, true, "true")
-                            }
-                            .setNegativeButton("取消") { _, _ ->
-                                resolveJsPromise(cbId, true, "false")
-                            }
-                            .setOnCancelListener { resolveJsPromise(cbId, true, "false") }
-                            .show()
                     }
                 }
 
                 @JavascriptInterface
                 fun showPrompt(cbId: Int, title: String, tip: String, defaultText: String, validatorFn: String) {
                     mainHandler.post {
-                        if (activity.isFinishing || activity.isDestroyed) {
-                            resolveJsPromise(cbId, true, "null")
-                            return@post
+                        showDotLinePrompt(activity, scheme, palette, cfg, title, tip, defaultText) { result ->
+                            val payload = if (result != null) JSONObject.quote(result) else "null"
+                            resolveJsPromise(cbId, true, payload)
                         }
-                        val et = EditText(activity).apply {
-                            setText(defaultText)
-                            hint = tip.ifBlank { "请输入内容" }
-                            setPadding(dpPx(14), dpPx(10), dpPx(14), dpPx(10))
-                        }
-                        AlertDialog.Builder(activity)
-                            .setTitle(title.ifBlank { "请输入" })
-                            .setMessage(tip)
-                            .setView(et)
-                            .setPositiveButton("确定") { _, _ ->
-                                resolveJsPromise(cbId, true, JSONObject.quote(et.text?.toString().orEmpty()))
-                            }
-                            .setNegativeButton("取消") { _, _ ->
-                                resolveJsPromise(cbId, true, "null")
-                            }
-                            .setOnCancelListener { resolveJsPromise(cbId, true, "null") }
-                            .show()
                     }
                 }
 
                 @JavascriptInterface
                 fun showSingleSelection(cbId: Int, title: String, itemsJson: String, defaultIdx: Int) {
                     mainHandler.post {
-                        if (activity.isFinishing || activity.isDestroyed) {
-                            resolveJsPromise(cbId, true, "null")
-                            return@post
-                        }
                         val items = try {
                             val arr = JSONArray(itemsJson)
                             Array(arr.length()) { i -> arr.optString(i, "") }
                         } catch (_: Throwable) {
                             emptyArray()
                         }
-                        if (items.isEmpty()) {
-                            resolveJsPromise(cbId, true, "null")
-                            return@post
+                        showDotLineSingleChoice(
+                            activity = activity,
+                            scheme = scheme,
+                            palette = palette,
+                            cfg = cfg,
+                            title = title,
+                            items = items,
+                            defaultIdx = defaultIdx,
+                            immediateSelect = false
+                        ) { chosen ->
+                            resolveJsPromise(cbId, true, chosen?.toString() ?: "null")
                         }
-                        var chosen = defaultIdx.coerceIn(0, items.lastIndex)
-                        AlertDialog.Builder(activity)
-                            .setTitle(title.ifBlank { "请选择" })
-                            .setSingleChoiceItems(items, chosen) { _, which -> chosen = which }
-                            .setPositiveButton("确定") { _, _ ->
-                                resolveJsPromise(cbId, true, chosen.toString())
-                            }
-                            .setNegativeButton("取消") { _, _ ->
-                                resolveJsPromise(cbId, true, "null")
-                            }
-                            .setOnCancelListener { resolveJsPromise(cbId, true, "null") }
-                            .show()
                     }
                 }
             }
@@ -632,14 +966,21 @@ object DxInAppEduImporter {
                 val descPart = if (ad.description.isNotBlank()) "\n${ad.description.take(44)}" else ""
                 "$catTag${ad.adapterName}$descPart"
             }.toTypedArray()
-            AlertDialog.Builder(activity)
-                .setTitle("$schoolName · 选择教务适配器")
-                .setItems(labels) { _, which ->
+            showDotLineSingleChoice(
+                activity = activity,
+                scheme = scheme,
+                palette = palette,
+                cfg = cfg,
+                title = "$schoolName · 选择教务适配器",
+                items = labels,
+                defaultIdx = 0,
+                immediateSelect = true
+            ) { which ->
+                if (which != null && which in usable.indices) {
                     val ad = usable[which]
                     openUrlInWebView(ad.importUrl, "${schoolName} · ${ad.adapterName}", ad)
                 }
-                .setNegativeButton("取消", null)
-                .show()
+            }
         }
 
         fun openSchoolAdapters(sc: SchoolEntry) {
@@ -870,8 +1211,11 @@ object DxInAppEduImporter {
         }
 
         dlg.setContentView(root)
+        dlg.setOnShowListener {
+            DxFontManager.applyToViewTree(root)
+        }
         dlg.window?.setLayout((dm.widthPixels * 0.94).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
-        dlg.show()
+        safeShowDialog(activity, dlg)
     }
 
     private fun injectShiguangBridgeShim(wv: WebView?) {

@@ -65,6 +65,18 @@
     return ksuExec("sh " + BRIDGE + " " + args);
   }
 
+  function shQuote(str) {
+    return "'" + String(str || "").replace(/'/g, "'\\''") + "'";
+  }
+
+  function formatBytesHuman(bytes) {
+    const n = Number(bytes || 0);
+    if (!isFinite(n) || n <= 0) return "0 B";
+    if (n >= 1048576) return (n / 1048576).toFixed(2) + " MB";
+    if (n >= 1024) return Math.max(1, Math.round(n / 1024)) + " KB";
+    return n + " B";
+  }
+
   function parseKv(text) {
     const out = {};
     String(text || "").split(/\r?\n/).forEach(function (line) {
@@ -185,7 +197,7 @@
     const hotNeedsReboot = kv.HOT_INSTALL_NEEDS_REBOOT === "1";
     const zyImpl = kv.ZYGISK_IMPL || "unknown";
     const diagReason = kv.DIAG_REASON || "";
-    const ver = kv.MODULE_VERSION || "1.0.3";
+    const ver = kv.MODULE_VERSION || "1.0.5";
 
     $("verPill").textContent = "v" + ver.replace(/^v/i, "");
     $("aboutVer").textContent = ver.replace(/^v/i, "");
@@ -335,9 +347,162 @@
     }
   }
 
+  function applyV2Status(kv) {
+    const installed = kv.V2_INSTALLED === "1";
+    const enabled = kv.V2_ENABLED === "1";
+    const tripped = kv.V2_TRIPPED === "1";
+    const packName = kv.V2_PACK_NAME || kv.V2_PACK_ID || "V2 主题包";
+    const packVer = kv.V2_PACK_VERSION || "1.0.0";
+    const mode = kv.V2_TAKEOVER_MODE || "skin";
+    const sha = kv.V2_SHA256 || "";
+    const shortSha = sha ? sha.slice(0, 8) : "--";
+    const sz = kv.V2_SIZE_BYTES || "0";
+    const rtSummary = kv.V2_RUNTIME_SUMMARY || "";
+
+    const pill = $("v2StatusPill");
+    if (pill) {
+      pill.classList.remove("is-ok", "is-warn", "is-danger");
+      if (!installed) {
+        pill.textContent = "未导入";
+      } else if (tripped) {
+        pill.textContent = "已触发熔断";
+        pill.classList.add("is-danger");
+      } else if (enabled) {
+        pill.textContent = "已启用 · " + mode;
+        pill.classList.add("is-ok");
+      } else {
+        pill.textContent = "已停用";
+        pill.classList.add("is-warn");
+      }
+    }
+
+    const tripBanner = $("v2TripBanner");
+    if (tripBanner) {
+      tripBanner.classList.toggle("hidden", !(installed && tripped));
+    }
+    const tripReasonEl = $("v2TripReason");
+    if (tripReasonEl && kv.V2_TRIPPED_REASON) {
+      tripReasonEl.textContent = kv.V2_TRIPPED_REASON;
+    }
+
+    const infoBox = $("v2InfoBox");
+    if (infoBox) {
+      infoBox.classList.toggle("hidden", !installed);
+    }
+    if (installed) {
+      if ($("v2PackTitle")) $("v2PackTitle").textContent = packName + "  v" + packVer;
+      if ($("v2PackMeta")) {
+        $("v2PackMeta").textContent = "接管模式：" + mode + " · SHA-256：" + shortSha + " · " + formatBytesHuman(sz);
+      }
+      const diagEl = $("v2RuntimeDiag");
+      if (diagEl) {
+        diagEl.classList.toggle("hidden", !rtSummary);
+        if (rtSummary) diagEl.textContent = "微信实况：" + rtSummary;
+      }
+    }
+
+    const toggleRow = $("v2ToggleRow");
+    if (toggleRow) toggleRow.classList.toggle("hidden", !installed);
+    setSwitchChecked("swV2Enabled", enabled ? "1" : "0");
+
+    const dangerBar = $("v2DangerBar");
+    if (dangerBar) dangerBar.classList.toggle("hidden", !installed);
+    const btnClear = $("btnV2ClearTrip");
+    if (btnClear) btnClear.classList.toggle("hidden", !(installed && tripped));
+  }
+
+  function refreshV2Status(silent) {
+    return runBridge("v2_status").then(function (out) {
+      applyV2Status(parseKv(out));
+    }).catch(function (err) {
+      const pill = $("v2StatusPill");
+      if (pill) pill.textContent = "离线";
+      if (!silent) showToast("读取 V2 状态失败: " + err.message);
+    });
+  }
+
+  function installV2FromPath(filePath) {
+    const cleanPath = String(filePath || "").trim();
+    if (!cleanPath) {
+      showToast("请输入或选择一个 V2 压缩包路径");
+      return Promise.resolve();
+    }
+    showToast("正在校验并同步 V2 压缩包至微信...");
+    return runBridge("v2_install " + shQuote(cleanPath)).then(function (out) {
+      const kv = parseKv(out);
+      const users = kv.OK_V2_INSTALL || "1";
+      const name = kv.V2_PACK_NAME || kv.V2_PACK_ID || "V2 主题包";
+      const mode = kv.V2_TAKEOVER_MODE || "skin";
+      showToast("已导入「" + name + "」[" + mode + "]（同步 " + users + " 个微信空间），请重启微信生效", 3800);
+      return refreshV2Status(true);
+    }).catch(function (err) {
+      showToast("V2 导入失败: " + err.message, 3600);
+    });
+  }
+
+  function renderV2ScanResults(rawOut) {
+    const listEl = $("v2ScanList");
+    if (!listEl) return;
+    while (listEl.firstChild) listEl.removeChild(listEl.firstChild);
+
+    const items = [];
+    String(rawOut || "").split(/\r?\n/).forEach(function (line) {
+      if (line.indexOf("FILE=") !== 0) return;
+      const body = line.slice(5);
+      const parts = body.split("|");
+      if (parts.length >= 3) {
+        items.push({
+          name: parts[0],
+          size: parts[1],
+          path: parts.slice(2).join("|")
+        });
+      }
+    });
+
+    listEl.classList.remove("hidden");
+    if (items.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "v2-scan-empty";
+      empty.textContent = "未在 /sdcard/Download/DX_2 发现 .zip / .dxtheme 文件（目录已自动创建，仅扫描 DX_2 目录，放入后重扫即可）";
+      listEl.appendChild(empty);
+      return;
+    }
+
+    items.forEach(function (item) {
+      const row = document.createElement("div");
+      row.className = "v2-scan-item";
+
+      const info = document.createElement("div");
+      info.className = "v2-scan-info";
+
+      const nameEl = document.createElement("div");
+      nameEl.className = "v2-scan-name";
+      nameEl.textContent = item.name;
+      info.appendChild(nameEl);
+
+      const metaEl = document.createElement("div");
+      metaEl.className = "v2-scan-meta";
+      metaEl.textContent = formatBytesHuman(item.size) + " · " + item.path;
+      info.appendChild(metaEl);
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "miuix-btn btn-primary v2-scan-btn";
+      btn.textContent = "导入";
+      btn.addEventListener("click", function () {
+        installV2FromPath(item.path);
+      });
+
+      row.appendChild(info);
+      row.appendChild(btn);
+      listEl.appendChild(row);
+    });
+  }
+
   function refreshStatus(silent) {
     return runBridge("status").then(function (out) {
       applyStatus(parseKv(out));
+      refreshV2Status(true);
       if (!silent) showToast("状态已刷新");
     }).catch(function (err) {
       $("statusBadge").textContent = "离线";
@@ -520,6 +685,72 @@
       $("btnGoSwitchesHub").addEventListener("click", function () {
         const swTab = document.querySelector('.rail-tab[data-tab="switches"]');
         if (swTab) swTab.click();
+      });
+    }
+
+    if ($("swV2Enabled")) {
+      $("swV2Enabled").addEventListener("change", function (e) {
+        const val = e.target.checked ? "1" : "0";
+        runBridge("v2_toggle " + val).then(function () {
+          showToast(val === "1" ? "已启用 V2 接管，重启微信后生效" : "已停用 V2 接管，重启微信后恢复默认 DL-UI", 3000);
+          return refreshV2Status(true);
+        }).catch(function (err) {
+          showToast("切换失败: " + err.message);
+          return refreshV2Status(true);
+        });
+      });
+    }
+
+    if ($("btnV2Scan")) {
+      $("btnV2Scan").addEventListener("click", function () {
+        showToast("正在扫描 /sdcard/Download/DX_2...");
+        runBridge("v2_scan").then(function (out) {
+          renderV2ScanResults(out);
+          const kv = parseKv(out);
+          showToast("扫描完成，发现 " + (kv.OK_V2_SCAN || "0") + " 个候选压缩包");
+        }).catch(function (err) {
+          showToast("扫描失败: " + err.message);
+        });
+      });
+    }
+
+    if ($("btnV2InstallPath") && $("v2PathInput")) {
+      $("btnV2InstallPath").addEventListener("click", function () {
+        installV2FromPath($("v2PathInput").value);
+      });
+    }
+
+    if ($("btnV2ClearTrip")) {
+      $("btnV2ClearTrip").addEventListener("click", function () {
+        runBridge("v2_clear_trip").then(function () {
+          showToast("已清除 V2 崩溃熔断标记，重启微信将重新挂载", 3000);
+          return refreshV2Status(true);
+        }).catch(function (err) {
+          showToast("清除熔断失败: " + err.message);
+        });
+      });
+    }
+
+    if ($("btnV2Remove")) {
+      $("btnV2Remove").addEventListener("click", function () {
+        runBridge("v2_remove").then(function () {
+          showToast("已移除 V2 包并回滚默认 DL-UI，请重启微信生效", 3200);
+          return refreshV2Status(true);
+        }).catch(function (err) {
+          showToast("回滚失败: " + err.message);
+        });
+      });
+    }
+
+    if ($("btnV2RestartWc")) {
+      $("btnV2RestartWc").addEventListener("click", function () {
+        showToast("正在重启微信应用 V2 配置...");
+        runBridge("restart_wechat").then(function () {
+          showToast("微信已重启");
+          setTimeout(function () { refreshStatus(true); }, 1400);
+        }).catch(function (err) {
+          showToast("重启微信失败: " + err.message);
+        });
       });
     }
 

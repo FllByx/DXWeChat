@@ -64,6 +64,8 @@ internal class MinusOneDrawerOverlay private constructor(
 ) : FrameLayout(activity) {
 
     private val dp = resources.displayMetrics.density
+    private val uiScale = (config?.uiScaleFactor() ?: 1f).coerceIn(0.82f, 1.22f)
+    private val visualStyleSig = computeVisualStyleSig(config)
     private val screenW = resources.displayMetrics.widthPixels
     private val drawerW = (screenW * 0.82f).toInt()
     private val statusBarH = resolveStatusBarHeight(activity)
@@ -93,7 +95,15 @@ internal class MinusOneDrawerOverlay private constructor(
     private var cardDragStartScrollY = 0
 
     private var hideBalances = false
-    private val profileSnapshot: WeChatRealDataProvider.ProfileSnapshot
+    private var profileSnapshot: WeChatRealDataProvider.ProfileSnapshot
+    private var avatarListenerRegistered = false
+    private val avatarListener: (Bitmap) -> Unit = { bmp ->
+        post {
+            if (!bmp.isRecycled) {
+                avatarView.setAvatarBitmap(bmp)
+            }
+        }
+    }
     private var lastWeather: WeChatRealDataProvider.WeatherSnapshot
     private var lastCashflow: WeChatRealDataProvider.CashflowSnapshot
     private var lastWallet = WeChatRealDataProvider.WalletSnapshot("--", "--", false)
@@ -144,19 +154,30 @@ internal class MinusOneDrawerOverlay private constructor(
             return true
         }
 
+        private fun computeVisualStyleSig(config: DxConfig?): Int {
+            var h = config?.getGlobalCardRadiusDp() ?: 18
+            h = h * 31 + (config?.getMomentsCardOpacityPct() ?: 88)
+            h = h * 31 + (config?.getDotLineStrokeLevel() ?: 1)
+            h = h * 31 + (config?.getUiScalePct() ?: 100)
+            h = h * 31 + (config?.getGlobalAvatarRadiusPct() ?: 50)
+            return h
+        }
+
         fun show(activity: Activity, scheme: MaterialMonetScheme, config: DxConfig? = null): Boolean {
             val decor = activity.window?.decorView as? ViewGroup ?: return false
             val dp = activity.resources.displayMetrics.density
             val spec = DotLinePatternRenderer.buildSpec(config, scheme, scheme.isDark, dp)
+            val styleSig = computeVisualStyleSig(config)
             val existing = drawersByDecor[decor] ?: decor.findViewWithTag<MinusOneDrawerOverlay>(TAG_DRAWER)
             if (existing != null) {
                 drawersByDecor[decor] = existing
-                if (existing.scheme == scheme && existing.patternSpec == spec) {
+                if (existing.scheme == scheme && existing.patternSpec == spec && existing.visualStyleSig == styleSig) {
                     val wantCashflow = config?.getMinusOneCardMode() == DxConfig.MINUS_ONE_CARD_CASHFLOW
                     existing.flipCardView.flipToMode(wantCashflow, animate = false)
                     existing.openAnimated()
                     return true
                 }
+                existing.unregisterAvatarListener()
                 existing.unregisterSystemBackCallback()
                 existing.resetHostTransform()
                 drawersByDecor.remove(decor)
@@ -190,6 +211,7 @@ internal class MinusOneDrawerOverlay private constructor(
             val decor = activity.window?.decorView as? ViewGroup ?: return
             val existing = drawersByDecor.remove(decor) ?: decor.findViewWithTag<MinusOneDrawerOverlay>(TAG_DRAWER) ?: return
             existing.animator?.cancel()
+            existing.unregisterAvatarListener()
             existing.unregisterSystemBackCallback()
             existing.resetHostTransform()
             existing.isOpen = false
@@ -247,10 +269,12 @@ internal class MinusOneDrawerOverlay private constructor(
         }
         addView(scrimView)
 
-        val cardBgColor = scheme.cardSurface
+        val cardRadiusDp = DxUnifiedCardKit.resolveCardRadiusDp(config)
+        val cardRadiusPx = cardRadiusDp * dp
+        val cardBgColor = DxUnifiedCardKit.resolveCardSurfaceColor(scheme, config)
         val tileBgColor = scheme.searchPillSurface
-        val dotLineStrokeColor = withAlpha(scheme.outlineVariant, if (scheme.isDark) 0xA8 else 0xC8)
-        val dotLineStrokePx = max(1, (1.0f * dp).toInt())
+        val dotLineStrokeColor = DxUnifiedCardKit.resolveDotLineStrokeColor(scheme, config)
+        val dotLineStrokePx = DxUnifiedCardKit.resolveDotLineStrokePx(dp, config)
         val dashColor = withAlpha(scheme.outlineVariant, if (scheme.isDark) 0x8C else 0xB8)
 
         drawerContainer = FrameLayout(activity).apply {
@@ -309,8 +333,14 @@ internal class MinusOneDrawerOverlay private constructor(
                 }
             }
         }
-        val avSize = (46f * dp).toInt()
-        avatarView = CircularAvatarView(activity, profile.avatarBitmap, profile.nickname, scheme).apply {
+        val avSize = (46f * dp * uiScale).toInt()
+        avatarView = CircularAvatarView(
+            activity,
+            profile.avatarBitmap,
+            profile.nickname,
+            scheme,
+            avatarRadiusPct = config?.getGlobalAvatarRadiusPct() ?: 50
+        ).apply {
             layoutParams = LinearLayout.LayoutParams(avSize, avSize).apply { marginEnd = (11f * dp).toInt() }
         }
         headerRow.addView(avatarView)
@@ -320,13 +350,13 @@ internal class MinusOneDrawerOverlay private constructor(
         }
         nameCol.addView(TextView(activity).apply {
             text = WeChatRealDataProvider.getGreeting()
-            textSize = 11.5f
+            textSize = 11.5f * uiScale
             includeFontPadding = false
             setTextColor(scheme.onSurfaceVariant)
         })
         nicknameTv = TextView(activity).apply {
             text = profile.nickname
-            textSize = 16.5f
+            textSize = 16.5f * uiScale
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(scheme.onSurface)
             maxLines = 1
@@ -430,12 +460,18 @@ internal class MinusOneDrawerOverlay private constructor(
             },
             onRequestCashflowRefresh = {
                 WeChatRealDataProvider.refreshCashflowAsync(activity, force = true) { updated -> bindCashflow(updated) }
-            }
+            },
+            cardRadiusDp = cardRadiusDp,
+            cardOpacityPct = config?.getMomentsCardOpacityPct() ?: 88,
+            strokeLevel = config?.getDotLineStrokeLevel() ?: 1,
+            uiScale = uiScale
         ).apply {
             layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         }
 
-        val ledgerBg = if (scheme.isDark) 0xFF1D212B.toInt() else scheme.primary
+        val ledgerBaseBg = if (scheme.isDark) 0xFF1D212B.toInt() else scheme.primary
+        val ledgerAlpha = maxOf((((config?.getMomentsCardOpacityPct() ?: 88) * 255) / 100), 0xD2).coerceIn(0, 255)
+        val ledgerBg = withAlpha(ledgerBaseBg, ledgerAlpha)
         val ledgerFg = if (scheme.isDark) 0xFFF3F5F8.toInt() else scheme.onPrimary
         val ledgerSubFg = withAlpha(ledgerFg, 0xB8)
         val ledgerDashCol = withAlpha(ledgerFg, 0x36)
@@ -443,7 +479,7 @@ internal class MinusOneDrawerOverlay private constructor(
 
         val walletCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = makeRoundRect(ledgerBg, 20f * dp, ledgerStrokeCol, if (scheme.isDark) dotLineStrokePx else 0)
+            background = makeRoundRect(ledgerBg, cardRadiusPx, ledgerStrokeCol, if (scheme.isDark) dotLineStrokePx else 0)
             setPadding((16f * dp).toInt(), (13f * dp).toInt(), (16f * dp).toInt(), (16f * dp).toInt())
             layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = (14f * dp).toInt()
@@ -592,7 +628,7 @@ internal class MinusOneDrawerOverlay private constructor(
         val quickRailCard = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = makeRoundRect(cardBgColor, 18f * dp, dotLineStrokeColor, dotLineStrokePx)
+            background = makeRoundRect(cardBgColor, cardRadiusPx, dotLineStrokeColor, dotLineStrokePx)
             setPadding((4f * dp).toInt(), (12f * dp).toInt(), (4f * dp).toInt(), (12f * dp).toInt())
             layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = (14f * dp).toInt()
@@ -647,7 +683,7 @@ internal class MinusOneDrawerOverlay private constructor(
         val momentsCard = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = makeRoundRect(cardBgColor, 18f * dp, dotLineStrokeColor, dotLineStrokePx)
+            background = makeRoundRect(cardBgColor, cardRadiusPx, dotLineStrokeColor, dotLineStrokePx)
             setPadding((13f * dp).toInt(), (13f * dp).toInt(), (12f * dp).toInt(), (13f * dp).toInt())
             layoutParams = LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1.48f).apply {
                 marginEnd = (10f * dp).toInt()
@@ -704,12 +740,16 @@ internal class MinusOneDrawerOverlay private constructor(
         })
         bentoRow.addView(momentsCard)
 
+        val dxCardBg = withAlpha(
+            scheme.primaryContainer,
+            maxOf((((config?.getMomentsCardOpacityPct() ?: 88) * 255) / 100), 0xB8).coerceIn(0, 255)
+        )
         val dxCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
             background = makeRoundRect(
-                scheme.primaryContainer,
-                18f * dp,
+                dxCardBg,
+                cardRadiusPx,
                 withAlpha(scheme.primary, if (scheme.isDark) 0x88 else 0x55),
                 dotLineStrokePx
             )
@@ -750,7 +790,7 @@ internal class MinusOneDrawerOverlay private constructor(
 
         val gridCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = makeRoundRect(cardBgColor, 20f * dp, dotLineStrokeColor, dotLineStrokePx)
+            background = makeRoundRect(cardBgColor, cardRadiusPx, dotLineStrokeColor, dotLineStrokePx)
             setPadding((10f * dp).toInt(), (16f * dp).toInt(), (10f * dp).toInt(), (16f * dp).toInt())
             layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = (14f * dp).toInt()
@@ -1055,6 +1095,30 @@ internal class MinusOneDrawerOverlay private constructor(
         decor?.findViewWithTag<View>(TAG_FLOATING_NAV)?.translationX = 0f
     }
 
+    private fun ensureAvatarListenerRegistered() {
+        if (avatarListenerRegistered) return
+        avatarListenerRegistered = true
+        try {
+            WeChatRealDataProvider.registerAvatarListener(avatarListener)
+        } catch (_: Throwable) {
+            avatarListenerRegistered = false
+        }
+    }
+
+    private fun unregisterAvatarListener() {
+        if (!avatarListenerRegistered) return
+        avatarListenerRegistered = false
+        try {
+            WeChatRealDataProvider.unregisterAvatarListener(avatarListener)
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        ensureAvatarListenerRegistered()
+    }
+
     private fun openAnimated() {
         closing = false
         isOpen = true
@@ -1064,7 +1128,15 @@ internal class MinusOneDrawerOverlay private constructor(
         isFocusableInTouchMode = true
         bringToFront()
         requestFocus()
+        ensureAvatarListenerRegistered()
         registerSystemBackCallback()
+
+        val freshProfile = WeChatRealDataProvider.readProfile(activity)
+        profileSnapshot = freshProfile
+        avatarView.setNickname(freshProfile.nickname)
+        freshProfile.avatarBitmap?.let { bmp ->
+            if (!bmp.isRecycled) avatarView.setAvatarBitmap(bmp)
+        }
         refreshPrivacyState()
 
         flipCardView.replayNumberFlowOnOpen()
@@ -1154,6 +1226,7 @@ internal class MinusOneDrawerOverlay private constructor(
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         animator?.cancel()
+        unregisterAvatarListener()
         unregisterSystemBackCallback()
         recycleVelocityTracker()
     }
@@ -1320,60 +1393,49 @@ internal class MinusOneDrawerOverlay private constructor(
     }
 
     private fun showAddCardDialog(cardBgColor: Int, strokeColor: Int, strokePx: Int) {
-        val allCards = DxConfig.UNIFIED_ALL_CARDS
-        val currentInContainer = HashSet<String>()
+        val currentInContainer = LinkedHashSet<String>()
         for (i in 0 until cardsContainer.childCount) {
             (cardsContainer.getChildAt(i) as? EditableCardSlot)?.let { slot ->
                 if (slot.cardId !in hiddenCardIds) currentInContainer.add(slot.cardId)
             }
         }
-        val labels = allCards.map { (id, name) ->
-            val srcTag = if (id in DxConfig.ME_HUB_DEFAULT_ORDER) "个人空间" else "负一屏"
-            "$name（$srcTag）"
-        }.toTypedArray()
-        val checked = BooleanArray(allCards.size) { i -> allCards[i].first in currentInContainer }
-        try {
-            android.app.AlertDialog.Builder(activity)
-                .setTitle("自定义负一屏卡片（支持全部 9 张卡片自由混排）")
-                .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
-                    checked[which] = isChecked
-                }
-                .setPositiveButton("应用") { _, _ ->
-                    val nextOrder = ArrayList<String>()
-                    val nextHidden = LinkedHashSet<String>()
+        DxUnifiedCardKit.showUnifiedCardPickerDialog(
+            activity = activity,
+            title = "自定义负一屏卡片",
+            subtitle = "自由混排负一屏与个人空间模块 · 拖动排序",
+            scheme = scheme,
+            config = config,
+            initialSelectedIds = currentInContainer
+        ) { selectedIds ->
+            val nextOrder = ArrayList<String>()
+            val nextHidden = LinkedHashSet<String>()
 
-                    for (i in 0 until cardsContainer.childCount) {
-                        val id = (cardsContainer.getChildAt(i) as? EditableCardSlot)?.cardId ?: continue
-                        val idx = allCards.indexOfFirst { it.first == id }
-                        if (idx >= 0 && checked[idx]) {
-                            nextOrder.add(id)
-                        } else if (id in DxConfig.MINUS_ONE_DEFAULT_ORDER) {
-                            nextOrder.add(id)
-                            nextHidden.add(id)
-                        }
-                    }
-
-                    for (i in allCards.indices) {
-                        val id = allCards[i].first
-                        if (checked[i] && id !in nextOrder) {
-                            nextOrder.add(id)
-                        }
-                    }
-                    hiddenCardIds.clear()
-                    hiddenCardIds.addAll(nextHidden)
-                    cardsContainer.removeAllViews()
-                    for (id in nextOrder) {
-                        cardSlotsById[id]?.let { slot ->
-                            (slot.parent as? ViewGroup)?.removeView(slot)
-                            cardsContainer.addView(slot)
-                        }
-                    }
-                    persistEditableCardLayout()
-                    syncEditableSlotsVisualState()
+            for (i in 0 until cardsContainer.childCount) {
+                val id = (cardsContainer.getChildAt(i) as? EditableCardSlot)?.cardId ?: continue
+                if (id in selectedIds) {
+                    nextOrder.add(id)
+                } else if (id in DxConfig.MINUS_ONE_DEFAULT_ORDER) {
+                    nextOrder.add(id)
+                    nextHidden.add(id)
                 }
-                .setNegativeButton("取消", null)
-                .show()
-        } catch (_: Throwable) {
+            }
+
+            for ((id, _) in DxConfig.UNIFIED_ALL_CARDS) {
+                if (id in selectedIds && id !in nextOrder) {
+                    nextOrder.add(id)
+                }
+            }
+            hiddenCardIds.clear()
+            hiddenCardIds.addAll(nextHidden)
+            cardsContainer.removeAllViews()
+            for (id in nextOrder) {
+                cardSlotsById[id]?.let { slot ->
+                    (slot.parent as? ViewGroup)?.removeView(slot)
+                    cardsContainer.addView(slot)
+                }
+            }
+            persistEditableCardLayout()
+            syncEditableSlotsVisualState()
         }
     }
 
@@ -1793,21 +1855,23 @@ internal class MinusOneDrawerOverlay private constructor(
 
     private class CircularAvatarView(
         context: Context,
-        private val bmp: Bitmap?,
-        nickname: String,
-        scheme: MaterialMonetScheme
+        initialBmp: Bitmap?,
+        initialNickname: String,
+        scheme: MaterialMonetScheme,
+        avatarRadiusPct: Int = 50
     ) : View(context) {
         private val dp = resources.displayMetrics.density
-        private val initial = nickname.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "W"
+        private val radiusPct = avatarRadiusPct.coerceIn(0, 50)
+        private var bmp: Bitmap? = initialBmp
+        private var initial: String = initialNickname.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "W"
         private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        private val shader = bmp?.takeIf { !it.isRecycled }?.let {
-            BitmapShader(it, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).also { s -> bmpPaint.shader = s }
-        }
+        private var shader: BitmapShader? = null
         private val mat = Matrix()
+        private val drawRect = RectF()
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = scheme.primaryContainer }
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 2f * dp
+            strokeWidth = 1.65f * dp
             color = scheme.primary
         }
         private val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1816,25 +1880,75 @@ internal class MinusOneDrawerOverlay private constructor(
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
 
+        init {
+            rebuildShader(initialBmp)
+        }
+
+        private fun rebuildShader(target: Bitmap?) {
+            val valid = target?.takeIf { !it.isRecycled }
+            shader = valid?.let {
+                BitmapShader(it, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).also { s ->
+                    bmpPaint.shader = s
+                }
+            }
+            if (shader == null) bmpPaint.shader = null
+        }
+
+        fun setAvatarBitmap(newBmp: Bitmap?) {
+            if (newBmp === bmp && shader != null) return
+            bmp = newBmp
+            rebuildShader(newBmp)
+            invalidate()
+        }
+
+        fun setNickname(newNick: String) {
+            val next = newNick.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "W"
+            if (next != initial) {
+                initial = next
+                invalidate()
+            }
+        }
+
         override fun onDraw(canvas: Canvas) {
             val w = width.toFloat(); val h = height.toFloat()
-            val r = min(w, h) * 0.5f
+            if (w <= 0f || h <= 0f) return
+            val s = min(w, h)
+            val r = s * 0.5f
             val cx = w * 0.5f; val cy = h * 0.5f
+            val cornerR = s * (radiusPct / 100f)
+            val inset = 1.4f * dp
+            drawRect.set(cx - r + inset, cy - r + inset, cx + r - inset, cy + r - inset)
             val privacyOn = PrivacyBlurEngine.isActive()
-            if (!privacyOn && bmp != null && shader != null && !bmp.isRecycled) {
-                val sc = max(w / bmp.width, h / bmp.height)
+            val curBmp = bmp
+            val curShader = shader
+            if (!privacyOn && curBmp != null && curShader != null && !curBmp.isRecycled) {
+                val sc = max(w / curBmp.width, h / curBmp.height)
                 mat.reset()
                 mat.setScale(sc, sc)
-                mat.postTranslate((w - bmp.width * sc) * 0.5f, (h - bmp.height * sc) * 0.5f)
-                shader.setLocalMatrix(mat)
-                canvas.drawCircle(cx, cy, r - 1.5f * dp, bmpPaint)
+                mat.postTranslate((w - curBmp.width * sc) * 0.5f, (h - curBmp.height * sc) * 0.5f)
+                curShader.setLocalMatrix(mat)
+                if (radiusPct >= 50) {
+                    canvas.drawCircle(cx, cy, r - inset, bmpPaint)
+                } else {
+                    canvas.drawRoundRect(drawRect, cornerR, cornerR, bmpPaint)
+                }
             } else {
-                canvas.drawCircle(cx, cy, r - 1.5f * dp, bgPaint)
+                if (radiusPct >= 50) {
+                    canvas.drawCircle(cx, cy, r - inset, bgPaint)
+                } else {
+                    canvas.drawRoundRect(drawRect, cornerR, cornerR, bgPaint)
+                }
                 txtPaint.textSize = r * (if (privacyOn) 0.58f else 0.85f)
                 val fm = txtPaint.fontMetrics
                 canvas.drawText(if (privacyOn) "隐" else initial, cx, cy - (fm.ascent + fm.descent) * 0.5f, txtPaint)
             }
-            canvas.drawCircle(cx, cy, r - 1.0f * dp, ringPaint)
+            val ringInset = 1.0f * dp
+            if (radiusPct >= 50) {
+                canvas.drawCircle(cx, cy, r - ringInset, ringPaint)
+            } else {
+                drawRect.set(cx - r + ringInset, cy - r + ringInset, cx + r - ringInset, cy + r - ringInset)
+                canvas.drawRoundRect(drawRect, cornerR, cornerR, ringPaint)
+            }
         }
     }
 

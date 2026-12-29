@@ -1,6 +1,5 @@
 package com.example.dx.feature.avatarTime
 
-import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -14,6 +13,8 @@ import android.view.View
 import android.view.ViewGroup
 import com.example.dx.feature.BaseDxFeature
 import com.example.dx.feature.FeatureContext
+import com.example.dx.feature.globalBg.GlobalBgFeature
+import com.example.dx.infra.DxHostBaseSdk
 import com.example.dx.infra.DxLog
 import java.lang.ref.WeakReference
 import java.lang.reflect.Field
@@ -424,8 +425,11 @@ class AvatarTimeFeature : BaseDxFeature() {
 
             val dm = root.resources.displayMetrics
             val dp = dm.density
-            val isNight = (root.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-                Configuration.UI_MODE_NIGHT_YES
+            val isNight = try {
+                GlobalBgFeature.isEffectiveDarkMode(root.context)
+            } catch (_: Throwable) {
+                DxHostBaseSdk.isEffectiveDarkMode(root.context)
+            }
 
             paint.color = if (isNight) 0xFFF3F4F6.toInt() else 0xFF111827.toInt()
             var textPx = sizeDp * dp

@@ -19,6 +19,18 @@ class DxConfigShareCodecTest {
             setDotLineAccent(DxConfig.ACCENT_ROSE)
             setFontScalePct(120)
             setRedPacketCardStyle(DxConfig.RED_PACKET_STYLE_TRANSPARENT)
+            setMeAvatarCentered(true)
+            setChatTextColorSelfEnabled(true)
+            setChatTextColorSelf(0xFF228833.toInt())
+            setChatTextColorOtherEnabled(true)
+            setChatTextColorOther(0xFF1122AA.toInt())
+            setDockAutoFadeEnabled(true)
+            setDockAutoFadeDelaySec(12)
+            setDockAutoFadeAlphaPct(5)
+            setHideContactsTabEnabled(true)
+            setHideDiscoverTabEnabled(true)
+            setHideMeTabEnabled(true)
+            setDiscoverDirectMomentsEnabled(true)
             setCustomWallpaperPath("/data/local/my_wp.jpg")
             setDisclaimerAccepted(true)
             setRingtoneWhiteList(listOf("wxid_mom"))
@@ -29,6 +41,18 @@ class DxConfigShareCodecTest {
         assertEquals(DxConfig.ACCENT_INK, dirty.getDotLineAccent())
         assertEquals(100, dirty.getFontScalePct())
         assertEquals(DxConfig.RED_PACKET_STYLE_SOLID, dirty.getRedPacketCardStyle())
+        assertFalse(dirty.isMeAvatarCentered())
+        assertFalse(dirty.isChatTextColorSelfEnabled())
+        assertEquals(0xFF14161B.toInt(), dirty.getChatTextColorSelf())
+        assertFalse(dirty.isChatTextColorOtherEnabled())
+        assertEquals(0xFF14161B.toInt(), dirty.getChatTextColorOther())
+        assertFalse(dirty.isDockAutoFadeEnabled())
+        assertEquals(4, dirty.getDockAutoFadeDelaySec())
+        assertEquals(22, dirty.getDockAutoFadeAlphaPct())
+        assertFalse(dirty.isHideContactsTabEnabled())
+        assertFalse(dirty.isHideDiscoverTabEnabled())
+        assertFalse(dirty.isHideMeTabEnabled())
+        assertFalse(dirty.isDiscoverDirectMomentsEnabled())
 
         assertEquals("/data/local/my_wp.jpg", dirty.getCustomWallpaperPath())
         assertTrue(dirty.isDisclaimerAccepted())
@@ -107,6 +131,18 @@ class DxConfigShareCodecTest {
             setChatTransitionSpeedPct(140)
             setActiveThemePackId("soft_aurora_glass")
             setOpeningAnimPreset(DxConfig.OPENING_ANIM_AURORA_PRISM)
+            setMeAvatarCentered(true)
+            setChatTextColorSelfEnabled(true)
+            setChatTextColorSelf(0xFF0F766E.toInt())
+            setChatTextColorOtherEnabled(true)
+            setChatTextColorOther(0xFF7C3AED.toInt())
+            setDockAutoFadeEnabled(true)
+            setDockAutoFadeDelaySec(9)
+            setDockAutoFadeAlphaPct(15)
+            setHideContactsTabEnabled(true)
+            setHideDiscoverTabEnabled(true)
+            setHideMeTabEnabled(true)
+            setDiscoverDirectMomentsEnabled(true)
 
             setCustomWallpaperPath("/data/user/0/secret/wp.jpg")
             setActiveThemePackPath("/storage/emulated/0/secret/aurora.dxtheme")
@@ -197,6 +233,18 @@ class DxConfigShareCodecTest {
         assertEquals(140, dst.getChatTransitionSpeedPct())
         assertEquals("soft_aurora_glass", dst.getActiveThemePackId())
         assertEquals(DxConfig.OPENING_ANIM_AURORA_PRISM, dst.getOpeningAnimPreset())
+        assertTrue(dst.isMeAvatarCentered())
+        assertTrue(dst.isChatTextColorSelfEnabled())
+        assertEquals(0xFF0F766E.toInt(), dst.getChatTextColorSelf())
+        assertTrue(dst.isChatTextColorOtherEnabled())
+        assertEquals(0xFF7C3AED.toInt(), dst.getChatTextColorOther())
+        assertTrue(dst.isDockAutoFadeEnabled())
+        assertEquals(9, dst.getDockAutoFadeDelaySec())
+        assertEquals(15, dst.getDockAutoFadeAlphaPct())
+        assertTrue(dst.isHideContactsTabEnabled())
+        assertTrue(dst.isHideDiscoverTabEnabled())
+        assertTrue(dst.isHideMeTabEnabled())
+        assertTrue(dst.isDiscoverDirectMomentsEnabled())
 
         assertEquals("", dst.getCustomWallpaperPath())
         assertEquals("", dst.getActiveThemePackPath())
@@ -303,5 +351,57 @@ class DxConfigShareCodecTest {
         assertTrue(DxConfigShareCodec.importCode("DX2-ABC", untouched).isFailure)
         assertTrue(DxConfigShareCodec.importCode("DX9-0000", untouched).isFailure)
         assertTrue(DxConfigShareCodec.inspectCode("").isFailure)
+    }
+
+    @Test
+    fun roundTripChatTextColorsMeAvatarCenteredAndDockAutoFadeIndividually() {
+        val src = DxConfig(InMemoryConfigStore()).apply {
+            setMeAvatarCentered(true)
+            setChatTextColorSelfEnabled(true)
+            setChatTextColorSelf(0xFFE11D48.toInt())
+            setChatTextColorOtherEnabled(false)
+            setChatTextColorOther(0xFF0284C7.toInt())
+            setDockAutoFadeEnabled(true)
+            setDockAutoFadeDelaySec(18)
+            setDockAutoFadeAlphaPct(0)
+        }
+
+        val code = DxConfigShareCodec.exportCode(src)
+        assertTrue(code.startsWith("DX2-"))
+        assertEquals(7, DxConfigShareCodec.inspectCode(code).getOrThrow())
+
+        val dst = DxConfig(InMemoryConfigStore())
+        val res = DxConfigShareCodec.importCode(code, dst).getOrThrow()
+        assertEquals(7, res.appliedCount)
+        assertTrue(dst.isMeAvatarCentered())
+        assertTrue(dst.isChatTextColorSelfEnabled())
+        assertEquals(0xFFE11D48.toInt(), dst.getChatTextColorSelf())
+        assertFalse(dst.isChatTextColorOtherEnabled())
+        assertEquals(0xFF0284C7.toInt(), dst.getChatTextColorOther())
+        assertTrue(dst.isDockAutoFadeEnabled())
+        assertEquals(18, dst.getDockAutoFadeDelaySec())
+        assertEquals(0, dst.getDockAutoFadeAlphaPct())
+    }
+
+    @Test
+    fun roundTripTabPurifyAndDiscoverDirectMomentsIndividually() {
+        val src = DxConfig(InMemoryConfigStore()).apply {
+            setHideContactsTabEnabled(true)
+            setHideDiscoverTabEnabled(false)
+            setHideMeTabEnabled(true)
+            setDiscoverDirectMomentsEnabled(true)
+        }
+
+        val code = DxConfigShareCodec.exportCode(src)
+        assertTrue(code.startsWith("DX2-"))
+        assertEquals(3, DxConfigShareCodec.inspectCode(code).getOrThrow())
+
+        val dst = DxConfig(InMemoryConfigStore())
+        val res = DxConfigShareCodec.importCode(code, dst).getOrThrow()
+        assertEquals(3, res.appliedCount)
+        assertTrue(dst.isHideContactsTabEnabled())
+        assertFalse(dst.isHideDiscoverTabEnabled())
+        assertTrue(dst.isHideMeTabEnabled())
+        assertTrue(dst.isDiscoverDirectMomentsEnabled())
     }
 }

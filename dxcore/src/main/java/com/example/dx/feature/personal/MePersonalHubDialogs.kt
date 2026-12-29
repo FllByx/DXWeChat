@@ -5,7 +5,6 @@ import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
@@ -13,6 +12,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -22,12 +22,16 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.example.dx.feature.globalBg.GlobalBgFeature
 import com.example.dx.feature.globalBg.MaterialMonetPalette
 import com.example.dx.infra.DxConfig
+import com.example.dx.infra.DxFontManager
+import com.example.dx.infra.DxHostBaseSdk
 import com.example.dx.ui.components.DotLineCalendarPickerView
 import com.example.dx.ui.panel.MiuiPalette
 import com.example.dx.ui.panel.MiuiWidgets
@@ -37,20 +41,35 @@ import java.util.Locale
 
 object MePersonalHubDialogs {
 
+    private fun canShowDialog(activity: Activity): Boolean =
+        !activity.isFinishing && !activity.isDestroyed && activity.window?.decorView?.windowToken != null
+
+    private fun safeShowDialog(activity: Activity, dialog: Dialog) {
+        if (!canShowDialog(activity)) return
+        try {
+            dialog.show()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun resolveEffectiveDark(activity: Activity, cfg: DxConfig): Boolean = try {
+        GlobalBgFeature.isEffectiveDarkMode(activity, cfg)
+    } catch (_: Throwable) {
+        DxHostBaseSdk.isEffectiveDarkMode(activity)
+    }
+
     private fun resolvePalette(activity: Activity): MiuiPalette {
         val cfg = DxConfig.fromContext(activity)
-        val sysNight = (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        val isDark = when (cfg.getGlobalBgMonetMode()) {
-            DxConfig.MONET_MODE_DARK -> true
-            DxConfig.MONET_MODE_LIGHT -> false
-            else -> sysNight
-        }
+        val isDark = resolveEffectiveDark(activity, cfg)
         val scheme = MaterialMonetPalette.resolve(activity, cfg.getDotLineAccent(), isDark, cfg.getDotLineCustomAccentRgb())
         return MiuiPalette.fromMonet(scheme)
     }
 
     private fun createSheetDialog(activity: Activity): Pair<Dialog, LinearLayout> {
-        val palette = resolvePalette(activity)
+        val cfg = DxConfig.fromContext(activity)
+        val isDark = resolveEffectiveDark(activity, cfg)
+        val scheme = MaterialMonetPalette.resolve(activity, cfg.getDotLineAccent(), isDark, cfg.getDotLineCustomAccentRgb())
+        val strokeColor = DxUnifiedCardKit.resolveDotLineStrokeColor(scheme, cfg)
         val dp = activity.resources.displayMetrics.density
         val dpPx = { v: Int -> (v * dp + 0.5f).toInt() }
         val dialog = Dialog(activity)
@@ -59,14 +78,19 @@ object MePersonalHubDialogs {
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = MiuiWidgets.roundedBg(palette.surface, dpPx(22).toFloat(), palette.divider, dpPx(1))
-            setPadding(dpPx(16), dpPx(16), dpPx(16), dpPx(16))
+            background = MiuiWidgets.roundedBg(scheme.cardSurface, dpPx(24).toFloat(), strokeColor, dpPx(1))
+            setPadding(dpPx(18), dpPx(18), dpPx(18), dpPx(16))
         }
         dialog.setContentView(root)
+        dialog.setOnShowListener {
+            DxFontManager.applyToViewTree(root)
+        }
         dialog.window?.apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setDimAmount(0.44f)
             val dm = activity.resources.displayMetrics
-            setLayout((dm.widthPixels * 0.93f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+            val targetW = kotlin.math.min((dm.widthPixels * 0.93f).toInt(), (436f * dp).toInt())
+            setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT)
             setGravity(Gravity.CENTER)
         }
         return dialog to root
@@ -80,42 +104,68 @@ object MePersonalHubDialogs {
         dpPx: (Int) -> Int,
         onClose: () -> Unit
     ): LinearLayout {
+        val wrap = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, dpPx(10))
+        }
         val bar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dpPx(12))
+            setPadding(0, 0, 0, dpPx(10))
         }
         val textCol = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dpPx(8)
+            }
         }
-        textCol.addView(TextView(activity).apply {
+        val titleLine = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleLine.addView(View(activity).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(palette.primary)
+            }
+            layoutParams = LinearLayout.LayoutParams(dpPx(6), dpPx(6)).apply {
+                marginEnd = dpPx(8)
+            }
+        })
+        titleLine.addView(TextView(activity).apply {
             text = title
-            textSize = 18f
+            textSize = 17.5f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(palette.textPrimary)
+            includeFontPadding = false
         })
+        textCol.addView(titleLine)
         if (subtitle.isNotBlank()) {
             textCol.addView(TextView(activity).apply {
                 text = subtitle
-                textSize = 11.8f
+                textSize = 11.5f
                 setTextColor(palette.textSecondary)
-                setPadding(0, dpPx(2), 0, 0)
+                setPadding(dpPx(14), dpPx(4), 0, 0)
             })
         }
         val closeBtn = TextView(activity).apply {
             text = "×"
-            textSize = 18f
+            textSize = 17f
             setTypeface(Typeface.DEFAULT_BOLD)
             gravity = Gravity.CENTER
             setTextColor(palette.textPrimary)
-            background = MiuiWidgets.rippleRoundedBg(palette.secondaryBtnBg, palette.ripple, dpPx(15).toFloat())
+            background = MiuiWidgets.roundedBg(palette.secondaryBtnBg, dpPx(999).toFloat(), palette.divider, dpPx(1))
             layoutParams = LinearLayout.LayoutParams(dpPx(32), dpPx(32))
             setOnClickListener { onClose() }
         }
         bar.addView(textCol)
         bar.addView(closeBtn)
-        return bar
+        wrap.addView(bar)
+        wrap.addView(View(activity).apply {
+            setBackgroundColor(palette.divider)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1.coerceAtLeast(dpPx(1)))
+        })
+        return wrap
     }
 
     private fun makeEditInput(
@@ -139,8 +189,8 @@ object MePersonalHubDialogs {
             maxLines = 5
             gravity = Gravity.TOP or Gravity.START
         }
-        setPadding(dpPx(12), dpPx(9), dpPx(12), dpPx(9))
-        background = MiuiWidgets.roundedBg(palette.secondaryBtnBg, dpPx(11).toFloat(), palette.divider, dpPx(1))
+        setPadding(dpPx(13), dpPx(10), dpPx(13), dpPx(10))
+        background = MiuiWidgets.roundedBg(palette.secondaryBtnBg, dpPx(14).toFloat(), palette.divider, dpPx(1))
     }
 
     fun showNotesDialog(activity: Activity, onChanged: () -> Unit) {
@@ -182,8 +232,8 @@ object MePersonalHubDialogs {
             setTypeface(Typeface.DEFAULT_BOLD)
             gravity = Gravity.CENTER
             setTextColor(palette.primary)
-            setPadding(dpPx(11), dpPx(9), dpPx(11), dpPx(9))
-            background = MiuiWidgets.rippleRoundedBg(palette.secondaryBtnBg, palette.ripple, dpPx(11).toFloat())
+            setPadding(dpPx(12), dpPx(9), dpPx(12), dpPx(9))
+            background = MiuiWidgets.roundedBg(palette.secondaryBtnBg, dpPx(999).toFloat(), palette.divider, dpPx(1))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginEnd = dpPx(6)
             }
@@ -194,8 +244,8 @@ object MePersonalHubDialogs {
             setTypeface(Typeface.DEFAULT_BOLD)
             gravity = Gravity.CENTER
             setTextColor(palette.onPrimary)
-            setPadding(dpPx(15), dpPx(9), dpPx(15), dpPx(9))
-            background = MiuiWidgets.rippleRoundedBg(palette.primary, palette.ripple, dpPx(11).toFloat())
+            setPadding(dpPx(16), dpPx(9), dpPx(16), dpPx(9))
+            background = MiuiWidgets.rippleRoundedBg(palette.primary, palette.ripple, dpPx(999).toFloat())
         }
         metaRow.addView(tagEt)
         metaRow.addView(calToggleBtn)
@@ -406,7 +456,7 @@ object MePersonalHubDialogs {
         })
 
         renderList()
-        dialog.show()
+        safeShowDialog(activity, dialog)
     }
 
     fun showAnniversaryDialog(activity: Activity, onChanged: () -> Unit) {
@@ -596,8 +646,8 @@ object MePersonalHubDialogs {
             setTypeface(Typeface.DEFAULT_BOLD)
             gravity = Gravity.CENTER
             setTextColor(palette.onPrimary)
-            setPadding(dpPx(14), dpPx(10), dpPx(14), dpPx(10))
-            background = MiuiWidgets.rippleRoundedBg(palette.primary, palette.ripple, dpPx(12).toFloat())
+            setPadding(dpPx(14), dpPx(11), dpPx(14), dpPx(11))
+            background = MiuiWidgets.rippleRoundedBg(palette.primary, palette.ripple, dpPx(999).toFloat())
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dpPx(10)
             }
@@ -782,7 +832,7 @@ object MePersonalHubDialogs {
         }
 
         renderList()
-        dialog.show()
+        safeShowDialog(activity, dialog)
     }
 
     fun showTimetableDialog(
@@ -932,7 +982,7 @@ object MePersonalHubDialogs {
         })
 
         refreshGrid()
-        dialog.show()
+        safeShowDialog(activity, dialog)
     }
 
     private fun showCourseEditorDialog(
@@ -1010,8 +1060,8 @@ object MePersonalHubDialogs {
                 setTypeface(Typeface.DEFAULT_BOLD)
                 gravity = Gravity.CENTER
                 setTextColor(0xFFD94A4A.toInt())
-                setPadding(dpPx(14), dpPx(10), dpPx(14), dpPx(10))
-                background = MiuiWidgets.rippleRoundedBg(palette.secondaryBtnBg, palette.ripple, dpPx(12).toFloat())
+                setPadding(dpPx(14), dpPx(11), dpPx(14), dpPx(11))
+                background = MiuiWidgets.roundedBg(palette.secondaryBtnBg, dpPx(999).toFloat(), palette.divider, dpPx(1))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dpPx(8) }
                 setOnClickListener {
                     PersonalDataStore.deleteCourse(activity, existing.id)
@@ -1026,8 +1076,8 @@ object MePersonalHubDialogs {
             setTypeface(Typeface.DEFAULT_BOLD)
             gravity = Gravity.CENTER
             setTextColor(palette.onPrimary)
-            setPadding(dpPx(14), dpPx(10), dpPx(14), dpPx(10))
-            background = MiuiWidgets.rippleRoundedBg(palette.primary, palette.ripple, dpPx(12).toFloat())
+            setPadding(dpPx(14), dpPx(11), dpPx(14), dpPx(11))
+            background = MiuiWidgets.rippleRoundedBg(palette.primary, palette.ripple, dpPx(999).toFloat())
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f)
             setOnClickListener {
                 val n = nameEt.text?.toString()?.trim().orEmpty()
@@ -1061,7 +1111,7 @@ object MePersonalHubDialogs {
             }
         })
         root.addView(btnRow)
-        dialog.show()
+        safeShowDialog(activity, dialog)
     }
 
     private fun showSemesterMetaDialog(activity: Activity, onSaved: () -> Unit) {
@@ -1110,8 +1160,8 @@ object MePersonalHubDialogs {
             setTypeface(Typeface.DEFAULT_BOLD)
             gravity = Gravity.CENTER
             setTextColor(palette.onPrimary)
-            setPadding(dpPx(14), dpPx(10), dpPx(14), dpPx(10))
-            background = MiuiWidgets.rippleRoundedBg(palette.primary, palette.ripple, dpPx(12).toFloat())
+            setPadding(dpPx(14), dpPx(11), dpPx(14), dpPx(11))
+            background = MiuiWidgets.rippleRoundedBg(palette.primary, palette.ripple, dpPx(999).toFloat())
             setOnClickListener {
                 PersonalDataStore.updateTimetableMeta(
                     activity,
@@ -1125,7 +1175,7 @@ object MePersonalHubDialogs {
                 onSaved()
             }
         })
-        dialog.show()
+        safeShowDialog(activity, dialog)
     }
 
     fun showPickupCodeDialog(activity: Activity, onChanged: () -> Unit) {
@@ -1201,7 +1251,7 @@ object MePersonalHubDialogs {
                                 Toast.makeText(activity, "未连接 DX App，请打开 DX App 并在「功能」页授予短信/通知权限", Toast.LENGTH_LONG).show()
                             }
                             !status.smsGranted && !status.notifGranted -> {
-                                val launch = activity.packageManager.getLaunchIntentForPackage("com.example.dx.opensource")
+                                val launch = activity.packageManager.getLaunchIntentForPackage("io.github.fllbyx.dxwechat")
                                 if (launch != null) activity.startActivity(launch)
                                 Toast.makeText(activity, "请在 DX App「功能」页开启短信读取权限与通知使用权", Toast.LENGTH_LONG).show()
                             }
@@ -1221,7 +1271,15 @@ object MePersonalHubDialogs {
                 }, "dx-pickup-scan-btn").start()
             }
         })
-        root.addView(quickRow)
+        val quickScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dpPx(8)
+            }
+            addView(quickRow)
+        }
+        root.addView(quickScroll)
 
         val formCard = MiuiWidgets.makeGroupCard(activity, palette, dpPx).apply {
             setPadding(dpPx(12), dpPx(10), dpPx(12), dpPx(10))
@@ -1243,8 +1301,8 @@ object MePersonalHubDialogs {
             setTypeface(Typeface.DEFAULT_BOLD)
             gravity = Gravity.CENTER
             setTextColor(palette.onPrimary)
-            setPadding(dpPx(12), dpPx(9), dpPx(12), dpPx(9))
-            background = MiuiWidgets.rippleRoundedBg(palette.primary, palette.ripple, dpPx(11).toFloat())
+            setPadding(dpPx(12), dpPx(10), dpPx(12), dpPx(10))
+            background = MiuiWidgets.rippleRoundedBg(palette.primary, palette.ripple, dpPx(999).toFloat())
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dpPx(8)
             }
@@ -1367,7 +1425,7 @@ object MePersonalHubDialogs {
             }
         }
         renderList()
-        dialog.show()
+        safeShowDialog(activity, dialog)
     }
 
     private class TimetableGridView(

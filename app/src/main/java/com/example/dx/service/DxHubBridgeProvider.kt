@@ -11,11 +11,14 @@ import java.io.File
 class DxHubBridgeProvider : ContentProvider() {
 
     companion object {
-        const val AUTHORITY = "com.example.dx.opensource.hub_bridge"
+        const val AUTHORITY = "${com.example.dx.infra.DxConstants.MODULE_PACKAGE}.hub_bridge"
         const val METHOD_ACK = "ack"
         const val METHOD_READ_PENDING = "read_pending"
         const val METHOD_STATUS = "status"
         const val METHOD_SCAN_SMS = "scan_sms"
+        const val METHOD_V2_STATUS = "v2_status"
+        const val METHOD_V2_REPORT_TRIP = "v2_report_trip"
+        const val PATH_V2_ACTIVE_ZIP = "v2_active.zip"
         const val KEY_JSON = "json"
         const val KEY_SEQ = "seq"
     }
@@ -63,12 +66,42 @@ class DxHubBridgeProvider : ContentProvider() {
                 DxHubBridgeStorage.ackPendingSyncQueue(ctx, ackSeq)
                 out.putBoolean("ok", true)
             }
+            METHOD_V2_STATUS -> {
+                val st = DxHubBridgeStorage.readV2PackState(ctx)
+                out.putBoolean("installed", st.installed)
+                out.putBoolean("enabled", st.enabled)
+                out.putString("packId", st.packId)
+                out.putString("packName", st.packName)
+                out.putString("packVersion", st.packVersion)
+                out.putString("takeoverMode", st.takeoverMode)
+                out.putString("sha256", st.sha256)
+                out.putLong("sizeBytes", st.sizeBytes)
+                out.putLong("importedAt", st.importedAt)
+                out.putString("trippedReason", st.trippedReason)
+                out.putLong("trippedAt", st.trippedAt)
+                out.putLong("clearTripSeq", st.clearTripSeq)
+                out.putString(KEY_JSON, st.toJson().toString())
+            }
+            METHOD_V2_REPORT_TRIP -> {
+                val packId = extras?.getString("packId").orEmpty()
+                val packName = extras?.getString("packName").orEmpty()
+                val reason = extras?.getString("reason")
+                    ?: "连续两次启动未稳定，已自动熔断并回退默认 DL-UI"
+                val ts = extras?.getLong("ts", System.currentTimeMillis()) ?: System.currentTimeMillis()
+                val ok = DxHubBridgeStorage.reportV2Trip(ctx, packId, packName, reason, ts)
+                out.putBoolean("ok", ok)
+            }
         }
         return out
     }
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
         val ctx = context ?: return null
+        if (uri.lastPathSegment == PATH_V2_ACTIVE_ZIP) {
+            val v2Zip = DxHubBridgeStorage.resolveV2ActiveZipFile(ctx)
+            if (!v2Zip.isFile) return null
+            return ParcelFileDescriptor.open(v2Zip, ParcelFileDescriptor.MODE_READ_ONLY)
+        }
         val f = File(File(ctx.filesDir, "dx_hub_bridge"), "pending_sync.json")
         if (!f.isFile) return null
         return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
@@ -82,7 +115,8 @@ class DxHubBridgeProvider : ContentProvider() {
         sortOrder: String?
     ): Cursor? = null
 
-    override fun getType(uri: Uri): String = "application/json"
+    override fun getType(uri: Uri): String =
+        if (uri.lastPathSegment == PATH_V2_ACTIVE_ZIP) "application/zip" else "application/json"
     override fun insert(uri: Uri, values: ContentValues?): Uri? = null
     override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0

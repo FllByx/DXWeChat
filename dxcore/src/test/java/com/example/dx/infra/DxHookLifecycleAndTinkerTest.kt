@@ -147,7 +147,7 @@ class DxHookLifecycleAndTinkerTest {
     }
 
     @Test
-    fun moduleVersionMatches102() {
-        assertEquals("1.0.3", DxConstants.MODULE_VERSION)
+    fun moduleVersionMatchesCurrentRelease() {
+        assertEquals("1.0.5", DxConstants.MODULE_VERSION)
     }
 }

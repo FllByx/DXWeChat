@@ -3,6 +3,7 @@ package com.example.dx.feature.globalBg
 import android.content.Context
 import android.graphics.Color
 import com.example.dx.infra.DxConfig
+import com.example.dx.infra.DxHostBaseSdk
 
 data class MaterialMonetScheme(
     val presetId: String,
@@ -47,6 +48,34 @@ internal object MaterialMonetPalette {
         PresetInfo(DxConfig.ACCENT_SLATE, "高级灰", 0xFF475569.toInt())
     )
 
+    val SEMANTIC_COLOR_KEYS: List<String> = listOf(
+        "surface_canvas",
+        "surface_top_bar",
+        "surface_card",
+        "surface_capsule",
+        "surface_dock",
+        "hairline_stroke",
+        "text_primary",
+        "text_secondary",
+        "fab_bg",
+        "accent_primary"
+    )
+
+    private fun safeResolveSemanticColor(key: String, isDark: Boolean): Int? = try {
+        DxHostBaseSdk.resolveSemanticColor(key, isDark)
+    } catch (_: Throwable) {
+        null
+    }
+
+    fun semanticColorSignature(isDark: Boolean): Int {
+        var h = if (isDark) 17 else 31
+        for (key in SEMANTIC_COLOR_KEYS) {
+            val c = safeResolveSemanticColor(key, isDark)
+            h = h * 31 + (c ?: 0x5A5A5A5A)
+        }
+        return h
+    }
+
     fun resolveSwatch(ctx: Context, presetId: String, customSeedArgb: Int = 0): Int =
         when (presetId) {
             DxConfig.ACCENT_BLUE -> 0xFF2563EB.toInt()
@@ -80,14 +109,24 @@ internal object MaterialMonetPalette {
             PRESETS.firstOrNull { it.id == id }?.label ?: "极简墨黑"
         }
 
-        val canvas = if (isDark) 0xFF0D0F13.toInt() else 0xFFF4F5F7.toInt()
-        val topBar = if (isDark) 0xFF12151B.toInt() else 0xFFF8F9FB.toInt()
-        val card = if (isDark) 0xFF181B22.toInt() else 0xFFFFFFFF.toInt()
-        val dock = if (isDark) 0xFF181B22.toInt() else 0xFFFFFFFF.toInt()
-        val pill = if (isDark) 0xFF222631.toInt() else 0xFFEDF0F5.toInt()
-        val onSurf = if (isDark) 0xFFF3F5F8.toInt() else 0xFF111318.toInt()
-        val onSurfVar = if (isDark) 0xFF96A0B0.toInt() else 0xFF666E7C.toInt()
-        val outline = if (isDark) 0xFF2E3442.toInt() else 0xFFD5DCE6.toInt()
+        val canvas = safeResolveSemanticColor("surface_canvas", isDark)
+            ?: if (isDark) 0xFF0D0F13.toInt() else 0xFFF4F5F7.toInt()
+        val topBar = safeResolveSemanticColor("surface_top_bar", isDark)
+            ?: if (isDark) 0xFF12151B.toInt() else 0xFFF8F9FB.toInt()
+        val card = safeResolveSemanticColor("surface_card", isDark)
+            ?: if (isDark) 0xFF181B22.toInt() else 0xFFFFFFFF.toInt()
+        val dock = safeResolveSemanticColor("surface_dock", isDark)
+            ?: if (isDark) 0xFF181B22.toInt() else 0xFFFFFFFF.toInt()
+        val pill = safeResolveSemanticColor("surface_capsule", isDark)
+            ?: if (isDark) 0xFF222631.toInt() else 0xFFEDF0F5.toInt()
+        val onSurf = safeResolveSemanticColor("text_primary", isDark)
+            ?: if (isDark) 0xFFF3F5F8.toInt() else 0xFF111318.toInt()
+        val onSurfVar = safeResolveSemanticColor("text_secondary", isDark)
+            ?: if (isDark) 0xFF96A0B0.toInt() else 0xFF666E7C.toInt()
+        val outline = safeResolveSemanticColor("hairline_stroke", isDark)
+            ?: if (isDark) 0xFF2E3442.toInt() else 0xFFD5DCE6.toInt()
+        val semFabBg = safeResolveSemanticColor("fab_bg", isDark)
+        val semAccent = safeResolveSemanticColor("accent_primary", isDark)
 
         val primary: Int
         val onPrimary: Int
@@ -173,6 +212,37 @@ internal object MaterialMonetPalette {
             }
         }
 
+        val finalPrimary: Int
+        val finalOnPrimary: Int
+        val finalPrimaryContainer: Int
+        val finalOnPrimaryContainer: Int
+        if (semAccent != null) {
+            finalPrimary = semAccent
+            finalOnPrimary = if (perceptualLuma(semAccent) > 0.58f) 0xFF111318.toInt() else Color.WHITE
+            finalPrimaryContainer = if (isDark) {
+                blendRgb(card, semAccent, 0.24f)
+            } else {
+                blendRgb(Color.WHITE, semAccent, 0.14f)
+            }
+            finalOnPrimaryContainer = if (isDark) {
+                blendRgb(semAccent, Color.WHITE, 0.55f)
+            } else {
+                blendRgb(semAccent, 0xFF111318.toInt(), 0.18f)
+            }
+        } else {
+            finalPrimary = primary
+            finalOnPrimary = onPrimary
+            finalPrimaryContainer = primaryContainer
+            finalOnPrimaryContainer = onPrimaryContainer
+        }
+
+        val finalFabContainer = semFabBg ?: card
+        val finalOnFabContainer = if (semFabBg != null) {
+            if (perceptualLuma(semFabBg) > 0.58f) 0xFF111318.toInt() else Color.WHITE
+        } else {
+            onSurf
+        }
+
         return MaterialMonetScheme(
             presetId = id,
             displayName = label,
@@ -182,12 +252,12 @@ internal object MaterialMonetPalette {
             cardSurface = card,
             navDockSurface = dock,
             searchPillSurface = pill,
-            fabContainer = card,
-            onFabContainer = onSurf,
-            primary = primary,
-            onPrimary = onPrimary,
-            primaryContainer = primaryContainer,
-            onPrimaryContainer = onPrimaryContainer,
+            fabContainer = finalFabContainer,
+            onFabContainer = finalOnFabContainer,
+            primary = finalPrimary,
+            onPrimary = finalOnPrimary,
+            primaryContainer = finalPrimaryContainer,
+            onPrimaryContainer = finalOnPrimaryContainer,
             onSurface = onSurf,
             onSurfaceVariant = onSurfVar,
             outlineVariant = outline,

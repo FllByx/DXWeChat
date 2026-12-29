@@ -26,6 +26,7 @@ object DxActivityLifecycleHub {
     private val onBeforeResumeListeners = CopyOnWriteArrayList<ListenerEntry<(Activity) -> Unit>>()
     private val onResumeListeners = CopyOnWriteArrayList<ListenerEntry<(Activity) -> Unit>>()
     private val onPauseListeners = CopyOnWriteArrayList<ListenerEntry<(Activity) -> Unit>>()
+    private val onDestroyListeners = CopyOnWriteArrayList<ListenerEntry<(Activity) -> Unit>>()
 
     fun ensureInstalled(hooker: DxHooker) {
         if (!hooksInstalled.compareAndSet(false, true)) return
@@ -80,7 +81,21 @@ object DxActivityLifecycleHub {
             DxLog.w(TAG, "Activity.onPause hook skipped: ${t.message}")
         }
 
-        DxLog.i(TAG, "Unified Activity lifecycle hub installed (3 hooks total)")
+        try {
+            val mOnDestroy = Activity::class.java.getDeclaredMethod("onDestroy")
+            mOnDestroy.isAccessible = true
+            hooker.hook(OWNER_KEY, "dx.hub.activity-on-destroy", mOnDestroy) { chain ->
+                val act = chain.thisObject as? Activity
+                if (act != null) {
+                    dispatchOnDestroy(act)
+                }
+                chain.proceed()
+            }
+        } catch (t: Throwable) {
+            DxLog.w(TAG, "Activity.onDestroy hook skipped: ${t.message}")
+        }
+
+        DxLog.i(TAG, "Unified Activity lifecycle hub installed (4 hooks total)")
     }
 
     fun registerOnCreate(id: String, priority: Int, callback: (Activity, Bundle?) -> Unit) {
@@ -99,11 +114,24 @@ object DxActivityLifecycleHub {
         putSorted(onPauseListeners, ListenerEntry(id, priority, callback))
     }
 
+    fun registerOnDestroy(tag: String, callback: (Activity) -> Unit) {
+        registerOnDestroy(tag, PRIORITY_FEATURE, callback)
+    }
+
+    fun registerOnDestroy(tag: String, priority: Int, callback: (Activity) -> Unit) {
+        putSorted(onDestroyListeners, ListenerEntry(tag, priority, callback))
+    }
+
+    fun unregisterOnDestroy(tag: String) {
+        onDestroyListeners.removeAll { it.id == tag }
+    }
+
     fun unregister(id: String) {
         onCreateListeners.removeAll { it.id == id }
         onBeforeResumeListeners.removeAll { it.id == id }
         onResumeListeners.removeAll { it.id == id }
         onPauseListeners.removeAll { it.id == id }
+        onDestroyListeners.removeAll { it.id == id }
     }
 
     internal fun clearAllForTest() {
@@ -111,6 +139,7 @@ object DxActivityLifecycleHub {
         onBeforeResumeListeners.clear()
         onResumeListeners.clear()
         onPauseListeners.clear()
+        onDestroyListeners.clear()
     }
 
     internal fun dispatchOnCreate(act: Activity, bundle: Bundle?) {
@@ -149,6 +178,16 @@ object DxActivityLifecycleHub {
                 entry.callback(act)
             } catch (t: Throwable) {
                 DxLog.w(TAG, "onPause listener [${entry.id}] isolated error: ${t.message}")
+            }
+        }
+    }
+
+    internal fun dispatchOnDestroy(act: Activity) {
+        for (entry in onDestroyListeners) {
+            try {
+                entry.callback(act)
+            } catch (t: Throwable) {
+                DxLog.w(TAG, "onDestroy listener [${entry.id}] isolated error: ${t.message}")
             }
         }
     }

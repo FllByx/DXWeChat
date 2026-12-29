@@ -25,6 +25,7 @@ import com.example.dx.feature.system.ScreenshotTipFeature
 import com.example.dx.infra.Diagnostics
 import com.example.dx.infra.DxConfig
 import com.example.dx.infra.DxHooker
+import com.example.dx.infra.DxHostBaseSdk
 import com.example.dx.infra.DxLog
 import com.example.dx.infra.DxStealthCleanup
 import com.example.dx.infra.FeatureState
@@ -48,6 +49,8 @@ class FeatureManager(
 ) {
     companion object {
         private const val TAG = "FeatureManager"
+
+        val NO_ANCHOR_FEATURES: Set<String> = setOf("sns_no_ad")
 
         fun defaultFeatures(): List<DxFeature> = listOf(
 
@@ -85,6 +88,22 @@ class FeatureManager(
             DxLog.w(TAG, "Recovered ${recoveries.size} crashed feature(s) via circuit breaker")
         }
 
+        var reconciledCount = 0
+        for (feature in features) {
+            if (!config.isFeatureEnabled(feature.key) && !config.hasExplicitFeatureChoice(feature.key)) {
+                val st = featureState.readState(feature.key)
+                if (st.enabled == true && st.installed && st.failure == null) {
+                    config.setFeatureEnabled(feature.key, true)
+                    reconciledCount++
+                    DxLog.w(TAG, "Reconciled lost feature flag [${feature.key}]=true from FeatureState")
+                }
+            }
+        }
+        if (reconciledCount > 0) {
+            config.flushMirrorNow()
+            DxLog.w(TAG, "Self-healed $reconciledCount feature flag(s) from FeatureState after config loss")
+        }
+
         val anchorResults = anchorResolver.resolveAll(
             specs = anchorTable.anchors,
             forceRefresh = false,
@@ -93,16 +112,20 @@ class FeatureManager(
         resolvedById = anchorResults.associateBy { it.spec.id }
 
         val byFeature = anchorResults.groupBy { it.spec.feature }
-        for (feature in features) {
-            val st = featureState.readState(feature.key)
-            if (st.failure?.startsWith("必选锚点缺失:") == true) {
-                val req = byFeature[feature.key].orEmpty().filter { it.spec.required }
-                if (req.all { it.status.isHookable }) {
-                    featureState.clearFailure(feature.key)
-                    config.setFeatureEnabled(feature.key, true)
-                    DxLog.i(TAG, "Auto-recovered [${feature.key}] after required anchors resolved (${req.size}/${req.size})")
+        if (anchorTable.anchors.isNotEmpty() && anchorResults.isNotEmpty()) {
+            for (feature in features) {
+                val st = featureState.readState(feature.key)
+                if (st.failure?.startsWith("必选锚点缺失:") == true) {
+                    val req = byFeature[feature.key].orEmpty().filter { it.spec.required }
+                    if (req.isNotEmpty() && req.all { it.status.isHookable }) {
+                        featureState.clearFailure(feature.key)
+                        config.setFeatureEnabled(feature.key, true)
+                        DxLog.i(TAG, "Auto-recovered [${feature.key}] after required anchors resolved (${req.size}/${req.size})")
+                    }
                 }
             }
+        } else {
+            DxLog.w(TAG, "Anchor target catalog is empty (anchorsTotal=${anchorTable.anchors.size}); skipping failure auto-recovery")
         }
 
         applyAll()
@@ -120,21 +143,41 @@ class FeatureManager(
         val specs = anchorTable.byFeature("anti_revoke")
         val results = anchorResolver.resolveAll(specs, forceRefresh = false, allowDexKitFallback = false)
         resolvedById = results.associateBy { it.spec.id }
+
+        val effectiveConfig = if (enabledInPrefs) {
+            config
+        } else {
+            val baseStore = object : com.example.dx.infra.ConfigStore {
+                override fun contains(key: String): Boolean =
+                    key == "feature.anti_revoke.enabled" || config.hasExplicitFeatureChoice(key.removePrefix("feature.").removeSuffix(".enabled"))
+                override fun getBoolean(key: String, defaultValue: Boolean): Boolean =
+                    when (key) {
+                        "feature.anti_revoke.enabled" -> true
+                        "feature.anti_revoke.grayTip" -> config.isAntiRevokeGrayTipEnabled()
+                        "feature.anti_revoke.blockSelf" -> config.isAntiRevokeBlockSelfEnabled()
+                        else -> defaultValue
+                    }
+                override fun putBoolean(key: String, value: Boolean) = Unit
+                override fun getInt(key: String, defaultValue: Int): Int = defaultValue
+                override fun putInt(key: String, value: Int) = Unit
+                override fun getString(key: String, defaultValue: String): String =
+                    if (key == "feature.anti_revoke.tipPrefix") config.getAntiRevokeTipPrefix() else defaultValue
+                override fun putString(key: String, value: String) = Unit
+            }
+            DxConfig(baseStore)
+        }
         val ctx = FeatureContext(
             appContext = appContext,
             classLoader = classLoader,
-            config = config,
+            config = effectiveConfig,
             hooker = hooker,
             resolvedAnchors = resolvedById,
             assetLoader = assetLoader,
             dataDir = reportDir
         )
         try {
-            if (!enabledInPrefs && enabledInState) {
-                config.setFeatureEnabled("anti_revoke", true)
-            }
             val res = antiRevoke.apply(ctx)
-            DxLog.i(TAG, "PUSH_ONLY anti_revoke apply result=$res")
+            DxLog.i(TAG, "PUSH_ONLY anti_revoke apply result=$res (read-only config, zero prefs write)")
         } catch (t: Throwable) {
             DxLog.e(TAG, "PUSH_ONLY anti_revoke failed: ${t.message}", t)
         }
@@ -150,10 +193,13 @@ class FeatureManager(
         config.setFeatureEnabled(featureKey, enabled)
         if (enabled) {
             featureState.clearFailure(featureKey)
+        } else {
+            featureState.markExplicitlyDisabled(featureKey)
         }
         val feature = features.firstOrNull { it.key == featureKey }
             ?: return ApplyResult.Failed("未知功能: $featureKey")
         val res = applySingleIsolated(feature)
+        config.flushMirrorNow()
         if (!enabled && config.isAutoCleanupTracesEnabled() &&
             DxConfig.ALL_FEATURE_KEYS.none { config.isFeatureEnabled(it) }
         ) {
@@ -301,13 +347,51 @@ class FeatureManager(
             return result
         }
 
+        val isUiSuppressedByV2 = when (feature.key) {
+            "global_bg" -> DxHostBaseSdk.isHeadlessTakeover()
+            "bubble_theme" -> DxHostBaseSdk.isHeadlessTakeover() ||
+                DxHostBaseSdk.isSlotDisabledByV2("chat_bubble_surface")
+            else -> false
+        }
+        if (isUiSuppressedByV2) {
+            try {
+                feature.revert(ctx)
+            } catch (_: Throwable) {
+            }
+            DxLog.i(TAG, "Feature [${feature.key}] yielded to V2 takeover (mode=${DxHostBaseSdk.getActiveTakeoverMode()})")
+            val result = ApplyResult.SkippedDisabled
+            lastApplyResults[feature.key] = result
+            return result
+        }
+
+        if (anchorTable.anchors.isEmpty() && feature.key !in NO_ANCHOR_FEATURES) {
+            DxLog.w(
+                TAG,
+                "Cannot apply [${feature.key}]: anchor target catalog is empty (anchorsTotal=0)"
+            )
+            try {
+                feature.revert(ctx)
+            } catch (_: Throwable) {
+            }
+            featureState.commitApply(feature.key, installed = false)
+            val missing = ApplyResult.SkippedMissingRequired(listOf("目标锚点库未加载(anchorsTotal=0)"))
+            lastApplyResults[feature.key] = missing
+            return missing
+        }
+
         return try {
             featureState.beginApply(feature.key)
             val result = feature.apply(ctx)
             when (result) {
                 is ApplyResult.Applied -> {
-                    featureState.commitApply(feature.key, installed = true)
-                    DxLog.i(TAG, "Feature [${feature.key}] applied (${result.hookCount} hooks)")
+                    if (result.hookCount > 0) {
+                        featureState.commitApply(feature.key, installed = true)
+                        DxLog.i(TAG, "Feature [${feature.key}] applied (${result.hookCount} hooks)")
+                    } else {
+
+                        featureState.commitApply(feature.key, installed = false)
+                        DxLog.w(TAG, "Feature [${feature.key}] returned Applied with 0 hooks (ZERO_HOOKS anomaly)")
+                    }
                 }
                 is ApplyResult.SkippedDisabled -> {
                     featureState.commitApply(feature.key, installed = false)
@@ -359,19 +443,41 @@ class FeatureManager(
 
     private fun buildAndPersistDiagnostics(anchorResults: List<AnchorResolutionResult>): Diagnostics.Report {
         val byFeature = anchorResults.groupBy { it.spec.feature }
+        val catalogEmpty = anchorTable.anchors.isEmpty() || anchorResults.isEmpty()
         val healthList = features.map { f ->
             val anchors = byFeature[f.key].orEmpty()
             val req = anchors.filter { it.spec.required }
             val reqResolved = req.count { it.status.isHookable }
             val state = featureState.readState(f.key)
             val enabled = config.isFeatureEnabled(f.key)
-            val applied = lastApplyResults[f.key] is ApplyResult.Applied
-            val statusLabel = when {
-                !state.failure.isNullOrBlank() -> "熔断/异常"
-                req.isNotEmpty() && reqResolved < req.size -> "锚点缺失"
-                req.any { it.status == AnchorStatus.RESOLVED_DEGRADED } -> "降级就绪"
-                else -> "就绪"
+            val lastApply = lastApplyResults[f.key]
+            val appliedResult = lastApply as? ApplyResult.Applied
+            val applied = appliedResult != null && appliedResult.hookCount > 0
+            val hookCount = appliedResult?.hookCount ?: 0
+            val needsAnchors = f.key !in NO_ANCHOR_FEATURES
+
+            val readiness = when {
+                !state.failure.isNullOrBlank() -> Diagnostics.FeatureReadiness.FAILED
+                needsAnchors && (catalogEmpty || anchors.isEmpty()) -> Diagnostics.FeatureReadiness.NO_TARGETS_LOADED
+                req.isNotEmpty() && reqResolved < req.size -> Diagnostics.FeatureReadiness.MISSING_ANCHOR
+                enabled && appliedResult != null && appliedResult.hookCount == 0 -> Diagnostics.FeatureReadiness.ZERO_HOOKS
+                enabled && applied -> Diagnostics.FeatureReadiness.ACTIVE
+                !needsAnchors -> Diagnostics.FeatureReadiness.NO_ANCHOR_NEEDED
+                else -> Diagnostics.FeatureReadiness.DISABLED
             }
+
+            val statusLabel = when (readiness) {
+                Diagnostics.FeatureReadiness.ACTIVE ->
+                    if (req.any { it.status == AnchorStatus.RESOLVED_DEGRADED }) "已激活(降级)" else "已激活"
+                Diagnostics.FeatureReadiness.DISABLED ->
+                    if (req.any { it.status == AnchorStatus.RESOLVED_DEGRADED }) "就绪(未开启·降级)" else "就绪(未开启)"
+                Diagnostics.FeatureReadiness.NO_ANCHOR_NEEDED -> "无需锚点"
+                Diagnostics.FeatureReadiness.NO_TARGETS_LOADED -> "未加载目标库"
+                Diagnostics.FeatureReadiness.ZERO_HOOKS -> "空挂钩异常"
+                Diagnostics.FeatureReadiness.MISSING_ANCHOR -> "缺失锚点"
+                Diagnostics.FeatureReadiness.FAILED -> "熔断/异常"
+            }
+
             Diagnostics.FeatureHealth(
                 featureKey = f.key,
                 displayName = f.displayName,
@@ -380,7 +486,9 @@ class FeatureManager(
                 requiredTotal = req.size,
                 requiredResolved = reqResolved,
                 statusLabel = statusLabel,
-                failure = state.failure
+                failure = state.failure,
+                readiness = readiness,
+                hookCount = hookCount
             )
         }
         val report = diagnostics.buildReport(

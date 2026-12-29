@@ -11,6 +11,7 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.os.SystemClock
 import android.text.TextPaint
 import android.text.TextUtils
@@ -20,6 +21,7 @@ import com.example.dx.feature.personal.ChineseLunarCalendar
 import com.example.dx.feature.personal.PersonalDataStore
 import com.example.dx.infra.DxConfig
 import com.example.dx.infra.DxFontManager
+import com.example.dx.infra.DxHostBaseSdk
 import com.example.dx.infra.PrivacyBlurEngine
 import com.example.dx.ui.DotLineGlyph
 import com.example.dx.ui.DotLineIcons
@@ -35,6 +37,9 @@ internal class HomeMonetBannerView(
 
     companion object {
         const val ALERT_SCROLL_PASSES = 2
+        const val ICON_BANNER_SEARCH = "banner_search"
+        const val ICON_BANNER_WEATHER = "banner_weather"
+        const val ICON_FAB_PLUS = "fab_plus"
     }
 
     internal class AlertMarqueeState(private val maxPasses: Int = ALERT_SCROLL_PASSES) {
@@ -109,7 +114,13 @@ internal class HomeMonetBannerView(
     private var courseAlertsEnabled: Boolean = true
     private var capsuleMode: Boolean = false
     private var displayMode: String = DxConfig.BANNER_MODE_WEATHER
+
+    private var bannerDiyScale: Float = 1.0f
+
+    private var uiScale: Float = 1.0f
+
     private var diyScale: Float = 1.0f
+    private var lastAppliedFontScalePct: Int = 100
     private var avatarRadiusPct: Int = 50
     private var capHeightDp: Int = 44
     private var capRadiusPct: Int = 50
@@ -135,6 +146,12 @@ internal class HomeMonetBannerView(
     private val marqueeTickRunnable = Runnable {
         marqueeTickScheduled = false
         onMarqueeFrame()
+    }
+
+    private val avatarListener: (Bitmap) -> Unit = { bmp ->
+        if (applyAvatarBitmap(bmp)) {
+            invalidate()
+        }
     }
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -208,6 +225,8 @@ internal class HomeMonetBannerView(
 
     private val tmpPath = Path()
     private val tmpRect = RectF()
+    private val sdkIconDstRect = RectF()
+    private val sdkIconPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val alertClipRect = RectF()
     private val shaderMatrix = Matrix()
     private val fallbackMediumTf: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -257,7 +276,9 @@ internal class HomeMonetBannerView(
                 displayMode = wantMode
                 dirty = true
             }
-            val wantScale = cfg.getBannerScalePct().coerceIn(60, 140) / 100f
+            val wantUiScale = cfg.uiScaleFactor().coerceIn(0.80f, 1.25f)
+            val wantBannerDiy = cfg.getBannerScalePct().coerceIn(60, 140) / 100f
+            val wantGeoScale = (wantBannerDiy * wantUiScale).coerceIn(0.55f, 1.60f)
             val wantAvPct = cfg.getGlobalAvatarRadiusPct().coerceIn(0, 50)
             val wantCapH = cfg.getBannerCapsuleHeightDp().coerceIn(24, 72)
             val wantCapRad = cfg.getBannerCapsuleRadiusPct().coerceIn(0, 50)
@@ -267,12 +288,14 @@ internal class HomeMonetBannerView(
             val wantCapStroke = cfg.getBannerCapsuleStrokeLevel().coerceIn(0, 3)
 
             var layoutChanged = false
-            if (kotlin.math.abs(diyScale - wantScale) > 0.004f) {
-                diyScale = wantScale
-                weatherTempPaint.textSize = 18.5f * dp * diyScale
-                weatherCityPaint.textSize = 12.2f * dp * diyScale
-                weatherTipPaint.textSize = 11.0f * dp * diyScale
-                alertTextPaint.textSize = 12.4f * dp * diyScale
+            if (kotlin.math.abs(diyScale - wantGeoScale) > 0.004f ||
+                kotlin.math.abs(uiScale - wantUiScale) > 0.004f ||
+                kotlin.math.abs(bannerDiyScale - wantBannerDiy) > 0.004f
+            ) {
+                uiScale = wantUiScale
+                bannerDiyScale = wantBannerDiy
+                diyScale = wantGeoScale
+                syncBannerTextSizes()
                 layoutChanged = true
                 dirty = true
             }
@@ -333,18 +356,10 @@ internal class HomeMonetBannerView(
             fallbackInitial = initial
             dirty = true
         }
-        if (profile.avatarBitmap != null && profile.avatarBitmap !== avatarBitmap && !profile.avatarBitmap.isRecycled) {
-            try {
-                avatarBitmap = profile.avatarBitmap
-                avatarShader = BitmapShader(profile.avatarBitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-                avatarPaint.shader = avatarShader
-                shaderMatrixDirty = true
-                dirty = true
-            } catch (_: Throwable) {
-                avatarBitmap = null
-                avatarShader = null
-                avatarPaint.shader = null
-            }
+        if (profile.avatarBitmap != null && applyAvatarBitmap(profile.avatarBitmap)) {
+            dirty = true
+        } else if (avatarBitmap == null || avatarBitmap?.isRecycled == true) {
+            WeChatRealDataProvider.loadSelfAvatarBitmapAsync(context)
         }
         if (weatherSnap != null && weatherSnap != weather) {
             weather = weatherSnap
@@ -498,8 +513,28 @@ internal class HomeMonetBannerView(
         return (weatherRect.width() - 48f * dp).coerceAtLeast(36f * dp)
     }
 
+    private fun applyAvatarBitmap(bmp: Bitmap): Boolean {
+        if (bmp.isRecycled || bmp === avatarBitmap) return false
+        return try {
+            avatarBitmap = bmp
+            avatarShader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            avatarPaint.shader = avatarShader
+            shaderMatrixDirty = true
+            true
+        } catch (_: Throwable) {
+            avatarBitmap = null
+            avatarShader = null
+            avatarPaint.shader = null
+            false
+        }
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        WeChatRealDataProvider.registerAvatarListener(avatarListener)
+        if (avatarBitmap == null || avatarBitmap?.isRecycled == true) {
+            WeChatRealDataProvider.loadSelfAvatarBitmapAsync(context)
+        }
         if (marquee.active || alertFadeOutStartMs > 0L) {
             lastMarqueeFrameMs = SystemClock.uptimeMillis()
             scheduleMarqueeTick()
@@ -507,6 +542,7 @@ internal class HomeMonetBannerView(
     }
 
     override fun onDetachedFromWindow() {
+        WeChatRealDataProvider.unregisterAvatarListener(avatarListener)
         removeCallbacks(marqueeTickRunnable)
         marqueeTickScheduled = false
         super.onDetachedFromWindow()
@@ -574,7 +610,7 @@ internal class HomeMonetBannerView(
         val sCy = avatarRect.centerY()
         searchRect.set(sRight - searchDiam, sCy - searchDiam * 0.5f, sRight, sCy + searchDiam * 0.5f)
 
-        val gapPx = if (capsuleMode) capGapDp * dp else 10f * dp
+        val gapPx = if (capsuleMode) capGapDp * dp * uiScale else 10f * dp * uiScale
         val wLeft = avatarRect.right + gapPx
         val wRight = (searchRect.left - gapPx).coerceAtLeast(wLeft)
         val wHalfH = if (capsuleMode) {
@@ -585,10 +621,25 @@ internal class HomeMonetBannerView(
         weatherRect.set(wLeft, sCy - wHalfH, wRight, sCy + wHalfH)
     }
 
+    private fun syncBannerTextSizes() {
+        val fontPct = DxFontManager.currentFontScalePct()
+        lastAppliedFontScalePct = fontPct
+        val textScale = (bannerDiyScale * (fontPct / 100f)).coerceIn(0.55f, 1.60f)
+        weatherTempPaint.textSize = 18.5f * dp * textScale
+        weatherCityPaint.textSize = 12.2f * dp * textScale
+        weatherTipPaint.textSize = 11.0f * dp * textScale
+        alertTextPaint.textSize = 12.4f * dp * textScale
+    }
+
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
+
+        val curFontPct = DxFontManager.currentFontScalePct()
+        if (curFontPct != lastAppliedFontScalePct) {
+            syncBannerTextSizes()
+        }
 
         val customTf = DxFontManager.currentTypeface()
         if (!tfInitialized || customTf !== lastAppliedTf) {
@@ -693,13 +744,58 @@ internal class HomeMonetBannerView(
                     canvas.drawCircle(sCx, sCy, sR - 0.5f * dp, searchRingPaint)
                 }
             }
-            DotLineIcons.draw(
-                canvas, DotLineGlyph.SEARCH, sCx, sCy, (searchRect.width() * 0.46f).coerceIn(13f * dp, 28f * dp),
-                searchIconPaint.color, searchIconPaint, weatherIconFill, tmpPath, tmpRect, strokeScale = 1.0f
-            )
+            val searchIconSize = (searchRect.width() * 0.46f).coerceIn(13f * dp, 28f * dp)
+            val drewSdkSearch = drawSdkResolvedIcon(canvas, ICON_BANNER_SEARCH, sCx, sCy, searchIconSize, searchIconPaint.color) ||
+                drawSdkResolvedIcon(canvas, DxHostBaseSdk.ICON_SEARCH, sCx, sCy, searchIconSize, searchIconPaint.color)
+            if (!drewSdkSearch) {
+                DotLineIcons.draw(
+                    canvas, DotLineGlyph.SEARCH, sCx, sCy, searchIconSize,
+                    searchIconPaint.color, searchIconPaint, weatherIconFill, tmpPath, tmpRect, strokeScale = 1.0f
+                )
+            }
             canvas.restore()
         }
     }
+
+    private fun drawSdkResolvedIcon(
+        canvas: Canvas,
+        iconKey: String,
+        cx: Float,
+        cy: Float,
+        size: Float,
+        tintColor: Int
+    ): Boolean {
+        val iconPx = size.toInt().coerceIn(16, 256)
+        val resolved: Any? = try {
+            DxHostBaseSdk.resolveIcon(iconKey, iconPx, tintColor)
+        } catch (_: Throwable) {
+            null
+        }
+        return when (resolved) {
+            is Bitmap -> {
+                if (resolved.isRecycled) return false
+                val half = size * 0.5f
+                sdkIconDstRect.set(cx - half, cy - half, cx + half, cy + half)
+                canvas.drawBitmap(resolved, null, sdkIconDstRect, sdkIconPaint)
+                true
+            }
+            is Drawable -> {
+                val half = (size * 0.5f).toInt().coerceAtLeast(1)
+                resolved.setBounds(
+                    (cx - half).toInt(),
+                    (cy - half).toInt(),
+                    (cx + half).toInt(),
+                    (cy + half).toInt()
+                )
+                resolved.draw(canvas)
+                true
+            }
+            else -> false
+        }
+    }
+
+    internal fun drawBannerPlusSdkIcon(canvas: Canvas, cx: Float, cy: Float, size: Float, tintColor: Int): Boolean =
+        drawSdkResolvedIcon(canvas, ICON_FAB_PLUS, cx, cy, size, tintColor)
 
     private fun drawDynamicCenterRegion(canvas: Canvas, alphaFrac: Float) {
         if (capsuleMode && weatherRect.width() >= 92f * dp) {
@@ -770,12 +866,12 @@ internal class HomeMonetBannerView(
         botStr: String,
         alphaFrac: Float
     ) {
-        val insetX = if (capsuleMode) 10f * dp else 0f
+        val insetX = if (capsuleMode) 10f * dp * diyScale else 0f
         val leftBound = weatherRect.left + insetX
         val availW = (weatherRect.width() - insetX * 2f).coerceAtLeast(0f)
         val cy = weatherRect.centerY()
-        val badgeSize = (32f * dp).coerceAtMost(weatherRect.height() * 0.82f)
-        val iconGap = 9f * dp
+        val badgeSize = (32f * dp * diyScale).coerceAtMost(weatherRect.height() * 0.84f)
+        val iconGap = 9f * dp * diyScale
         val maxTextW = (availW - badgeSize - iconGap).coerceAtLeast(0f)
         if (maxTextW <= 20f * dp) return
 
@@ -797,7 +893,8 @@ internal class HomeMonetBannerView(
         weatherBadgeRect.setEmpty()
         canvas.drawCircle(bCx, cy, bR, weatherBadgeFillPaint)
         canvas.drawCircle(bCx, cy, bR - 0.5f * dp, weatherBadgeStrokePaint)
-        avatarInitialPaint.textSize = 12.5f * dp
+        val badgeTextScale = (bannerDiyScale * DxFontManager.currentFontScaleFactor()).coerceIn(0.55f, 1.60f)
+        avatarInitialPaint.textSize = 12.5f * dp * badgeTextScale
         val prevColor = avatarInitialPaint.color
         avatarInitialPaint.color = weatherAccentInk
         canvas.drawText(badgeLabel, bCx, DxFontManager.visualCenterBaseline(avatarInitialPaint, cy, badgeLabel), avatarInitialPaint)
@@ -806,7 +903,7 @@ internal class HomeMonetBannerView(
         val textLeft = blockLeft + badgeSize + iconGap
         val topH = DxFontManager.visualTextHeight(weatherCityPaint, "课程")
         val botH = DxFontManager.visualTextHeight(weatherTipPaint, "10:00")
-        val totalH = topH + 4.5f * dp + botH
+        val totalH = topH + 4.5f * dp * diyScale + botH
         val topCenterY = cy - totalH * 0.5f + topH * 0.5f
         val botCenterY = cy + totalH * 0.5f - botH * 0.5f
         val prevCityColor = weatherCityPaint.color
@@ -818,14 +915,14 @@ internal class HomeMonetBannerView(
     }
 
     private fun drawDotLineWeatherRegion(canvas: Canvas, alphaFrac: Float) {
-        val insetX = if (capsuleMode) 10f * dp else 0f
+        val insetX = if (capsuleMode) 10f * dp * diyScale else 0f
         val availW = weatherRect.width() - insetX * 2f
         if (availW < 84f * dp || alphaFrac <= 0.01f) return
         val cy = weatherRect.centerY()
         val dark = scheme?.isDark == true
 
-        val badgeSize = (34f * dp).coerceAtMost(weatherRect.height() * 0.84f)
-        val iconGap = 9f * dp
+        val badgeSize = (34f * dp * diyScale).coerceAtMost(weatherRect.height() * 0.86f)
+        val iconGap = 9f * dp * diyScale
         val maxTextW = (availW - badgeSize - iconGap).coerceAtLeast(0f)
         if (maxTextW <= 24f * dp) return
 
@@ -873,20 +970,22 @@ internal class HomeMonetBannerView(
         weatherBadgeRect.set(bCx - bR - 4f * dp, cy - bR - 4f * dp, bCx + bR + 4f * dp, cy + bR + 4f * dp)
         canvas.drawCircle(bCx, cy, bR, weatherBadgeFillPaint)
         canvas.drawCircle(bCx, cy, bR - 0.5f * dp, weatherBadgeStrokePaint)
-        DotLineWeatherGlyphs.drawWeather(
-            canvas = canvas,
-            kind = weather.kind,
-            cx = bCx,
-            cy = cy,
-            size = badgeSize * 0.68f,
-            primaryColor = weatherPrimaryInk,
-            accentColor = weatherAccentInk,
-            strokePaint = weatherIconStroke,
-            fillPaint = weatherIconFill,
-            path = tmpPath,
-            rect = tmpRect,
-            strokeScale = 1.0f
-        )
+        if (!drawSdkResolvedIcon(canvas, ICON_BANNER_WEATHER, bCx, cy, badgeSize * 0.68f, weatherPrimaryInk)) {
+            DotLineWeatherGlyphs.drawWeather(
+                canvas = canvas,
+                kind = weather.kind,
+                cx = bCx,
+                cy = cy,
+                size = badgeSize * 0.68f,
+                primaryColor = weatherPrimaryInk,
+                accentColor = weatherAccentInk,
+                strokePaint = weatherIconStroke,
+                fillPaint = weatherIconFill,
+                path = tmpPath,
+                rect = tmpRect,
+                strokeScale = 1.0f
+            )
+        }
 
         val activeAlert = weather.alert
         if (activeAlert != null && !activeAlert.isTest && alertsEnabled) {
@@ -901,7 +1000,7 @@ internal class HomeMonetBannerView(
         val textLeft = blockLeft + badgeSize + iconGap
         val topH = DxFontManager.visualTextHeight(weatherTempPaint, "20°")
         val botH = DxFontManager.visualTextHeight(weatherTipPaint, "多云 · 0°/8°")
-        val rowGap = 4.5f * dp
+        val rowGap = 4.5f * dp * diyScale
         val totalH = topH + rowGap + botH
         val topCenterY = cy - totalH * 0.5f + topH * 0.5f
         val botCenterY = cy + totalH * 0.5f - botH * 0.5f
@@ -928,7 +1027,7 @@ internal class HomeMonetBannerView(
             marquee.severity >= 2 -> if (dark) 0xFFFB7185.toInt() else 0xFFE11D48.toInt()
             else -> if (dark) 0xFFFBBF24.toInt() else 0xFFD97706.toInt()
         }
-        val pillH = (36f * dp).coerceAtMost(weatherRect.height() * 0.90f)
+        val pillH = (36f * dp * diyScale).coerceAtMost(weatherRect.height() * 0.92f)
         val cy = weatherRect.centerY()
         val top = cy - pillH * 0.5f
         val bottom = cy + pillH * 0.5f

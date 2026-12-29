@@ -1,17 +1,26 @@
 package com.example.dx.service
 
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
 import com.example.dx.infra.DxConstants
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.security.MessageDigest
 import java.util.UUID
+import java.util.zip.ZipInputStream
 
 object DxHubBridgeStorage {
     private val lock = Any()
-    const val ACTION_HUB_SYNC = "com.example.dx.opensource.ACTION_HUB_SYNC"
+    const val ACTION_HUB_SYNC = "io.github.fllbyx.dxwechat.ACTION_HUB_SYNC"
     const val EXTRA_HUB_SYNC_JSON = "dx_hub_sync_json"
 
     data class ParsedPickup(
@@ -389,6 +398,694 @@ object DxHubBridgeStorage {
             }
         } catch (t: Throwable) {
             false to "教务课表解析失败：${t.message}"
+        }
+    }
+
+    const val V2_SCAN_DIR_PATH = "/storage/emulated/0/Download/DX_2"
+    const val V2_SCAN_DIR_DISPLAY = "/sdcard/Download/DX_2"
+
+    const val MAX_V2_ZIP_BYTES: Long = 40L * 1024L * 1024L
+    private const val MAX_V2_DECOMPRESSED_BYTES: Long = 96L * 1024L * 1024L
+    private const val MAX_V2_ZIP_ENTRIES: Int = 512
+    private const val MAX_V2_MANIFEST_BYTES: Int = 512 * 1024
+
+    data class ScannedV2Candidate(
+        val displayName: String,
+        val sizeBytes: Long,
+        val filePath: String?,
+        val contentUri: Uri?
+    )
+
+    private fun isV2ArchiveFileName(name: String): Boolean {
+        val lower = name.trim().lowercase(java.util.Locale.ROOT)
+        return lower.endsWith(".zip") || lower.endsWith(".dxtheme")
+    }
+
+    fun scanV2DirectoryOnly(context: Context): List<ScannedV2Candidate> {
+        val byName = LinkedHashMap<String, ScannedV2Candidate>()
+
+        val scanDir = File(V2_SCAN_DIR_PATH)
+        runCatching {
+            if (!scanDir.exists()) scanDir.mkdirs()
+        }
+
+        if (scanDir.isDirectory && scanDir.canRead()) {
+            val files = runCatching { scanDir.listFiles() }.getOrNull()
+            if (files != null) {
+                for (f in files) {
+                    if (!f.isFile || !f.canRead()) continue
+                    val name = f.name?.trim() ?: continue
+                    if (name.isEmpty() || !isV2ArchiveFileName(name)) continue
+                    val key = name.lowercase(java.util.Locale.ROOT)
+                    if (!byName.containsKey(key)) {
+                        byName[key] = ScannedV2Candidate(
+                            displayName = name,
+                            sizeBytes = f.length().coerceAtLeast(0L),
+                            filePath = f.absolutePath,
+                            contentUri = null
+                        )
+                    }
+                }
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                val projection = arrayOf(
+                    MediaStore.MediaColumns._ID,
+                    MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.SIZE,
+                    MediaStore.MediaColumns.RELATIVE_PATH
+                )
+                val selection =
+                    "(${MediaStore.MediaColumns.RELATIVE_PATH} = ? OR ${MediaStore.MediaColumns.RELATIVE_PATH} = ?)"
+                val selectionArgs = arrayOf("Download/DX_2/", "Download/DX_2")
+                val sortOrder = "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+                context.contentResolver.query(
+                    collection,
+                    projection,
+                    selection,
+                    selectionArgs,
+                    sortOrder
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                    val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+                    val relCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.RELATIVE_PATH)
+                    while (cursor.moveToNext()) {
+                        val rel = cursor.getString(relCol)?.trim() ?: continue
+                        if (rel != "Download/DX_2/" && rel != "Download/DX_2") continue
+                        val name = cursor.getString(nameCol)?.trim() ?: continue
+                        if (name.isEmpty() || name.contains('/') || name.contains('\\')) continue
+                        if (!isV2ArchiveFileName(name)) continue
+                        val id = cursor.getLong(idCol)
+                        val size = cursor.getLong(sizeCol).coerceAtLeast(0L)
+                        val uri = ContentUris.withAppendedId(collection, id)
+                        val key = name.lowercase(java.util.Locale.ROOT)
+                        val existing = byName[key]
+                        if (existing == null) {
+                            byName[key] = ScannedV2Candidate(
+                                displayName = name,
+                                sizeBytes = size,
+                                filePath = null,
+                                contentUri = uri
+                            )
+                        } else if (existing.contentUri == null) {
+                            byName[key] = existing.copy(contentUri = uri)
+                        }
+                    }
+                }
+            }
+        }
+
+        return byName.values.sortedBy { it.displayName.lowercase(java.util.Locale.ROOT) }
+    }
+
+    private val V2_ALLOWED_TAKEOVER_MODES = setOf("skin", "slot", "headless")
+    private val V2_FORBIDDEN_EXTS = setOf(
+        "dex", "so", "apk", "jar", "class", "sh", "odex", "oat", "vdex",
+        "elf", "exe", "dll", "bat", "cmd", "ps1", "py", "js", "wasm"
+    )
+    private val V2_ID_REGEX = Regex("^[a-zA-Z0-9][a-zA-Z0-9_.\\-]{1,47}$")
+
+    data class V2PackValidationResult(
+        val valid: Boolean,
+        val error: String? = null,
+        val packId: String = "",
+        val packName: String = "",
+        val packVersion: String = "1.0.0",
+        val takeoverMode: String = "skin",
+        val engineSchema: Int = 2,
+        val sha256: String = "",
+        val sizeBytes: Long = 0L,
+        val iconCount: Int = 0,
+        val bubbleCount: Int = 0,
+        val fontCount: Int = 0,
+        val hasWallpaper: Boolean = false,
+        val summary: String = ""
+    )
+
+    data class V2PackState(
+        val installed: Boolean = false,
+        val enabled: Boolean = false,
+        val packId: String = "",
+        val packName: String = "",
+        val packVersion: String = "",
+        val takeoverMode: String = "skin",
+        val sha256: String = "",
+        val sizeBytes: Long = 0L,
+        val importedAt: Long = 0L,
+        val trippedReason: String = "",
+        val trippedAt: Long = 0L,
+        val clearTripSeq: Long = 0L,
+        val iconCount: Int = 0,
+        val bubbleCount: Int = 0,
+        val fontCount: Int = 0,
+        val hasWallpaper: Boolean = false,
+        val runtimeDiagSummary: String = ""
+    ) {
+        val isTripped: Boolean get() = trippedReason.isNotBlank()
+        val shortSha: String get() = if (sha256.length >= 8) sha256.substring(0, 8) else sha256
+
+        fun toJson(): JSONObject = JSONObject()
+            .put("installed", installed)
+            .put("enabled", enabled)
+            .put("packId", packId)
+            .put("packName", packName)
+            .put("packVersion", packVersion)
+            .put("takeoverMode", takeoverMode)
+            .put("sha256", sha256)
+            .put("sizeBytes", sizeBytes)
+            .put("importedAt", importedAt)
+            .put("trippedReason", trippedReason)
+            .put("trippedAt", trippedAt)
+            .put("clearTripSeq", clearTripSeq)
+            .put("iconCount", iconCount)
+            .put("bubbleCount", bubbleCount)
+            .put("fontCount", fontCount)
+            .put("hasWallpaper", hasWallpaper)
+    }
+
+    fun resolveV2Dir(ctx: Context): File =
+        File(ctx.filesDir, "dx_v2").apply { mkdirs() }
+
+    fun resolveV2ActiveZipFile(ctx: Context): File =
+        File(resolveV2Dir(ctx), "active_v2.zip")
+
+    private fun resolveV2StateFile(ctx: Context): File =
+        File(resolveV2Dir(ctx), "v2_state.json")
+
+    private fun resolveExternalV2Dir(): File? {
+        return try {
+            val hostPkg = try {
+                DxConstants.hostPackage().takeIf { it.isNotBlank() } ?: "com.tencent.mm"
+            } catch (_: Throwable) {
+                "com.tencent.mm"
+            }
+            val extRoot = Environment.getExternalStorageDirectory()
+            val mediaRoot = File(extRoot, "Android/media/$hostPkg")
+            if (!mediaRoot.exists()) return null
+            val v2Dir = File(mediaRoot, "dx/v2")
+            if (!v2Dir.exists()) v2Dir.mkdirs()
+            if (v2Dir.isDirectory && v2Dir.canWrite()) v2Dir else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun resolveReadableExternalV2Dir(): File? {
+        return try {
+            val hostPkg = try {
+                DxConstants.hostPackage().takeIf { it.isNotBlank() } ?: "com.tencent.mm"
+            } catch (_: Throwable) {
+                "com.tencent.mm"
+            }
+            val v2Dir = File(Environment.getExternalStorageDirectory(), "Android/media/$hostPkg/dx/v2")
+            if (v2Dir.isDirectory && v2Dir.canRead()) v2Dir else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun validateV2ZipFile(file: File): V2PackValidationResult {
+        if (!file.isFile || !file.canRead()) {
+            return V2PackValidationResult(false, "所选 V2 压缩包不存在或不可读取")
+        }
+        val sizeBytes = file.length()
+        if (sizeBytes < 22L) {
+            return V2PackValidationResult(false, "文件体积过小（$sizeBytes B），不是合法的 ZIP 压缩包")
+        }
+        if (sizeBytes > MAX_V2_ZIP_BYTES) {
+            val mb = String.format(java.util.Locale.ROOT, "%.1f", sizeBytes / (1024.0 * 1024.0))
+            return V2PackValidationResult(false, "V2 主题包超出 40MB 安全上限（当前 ${mb}MB）")
+        }
+
+        val md = MessageDigest.getInstance("SHA-256")
+        val header = ByteArray(4)
+        var headerRead = 0
+        try {
+            file.inputStream().use { ins ->
+                val buf = ByteArray(65536)
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    if (headerRead < 4) {
+                        val copyLen = minOf(4 - headerRead, n)
+                        System.arraycopy(buf, 0, header, headerRead, copyLen)
+                        headerRead += copyLen
+                    }
+                    md.update(buf, 0, n)
+                }
+            }
+        } catch (t: Throwable) {
+            return V2PackValidationResult(false, "读取压缩包失败：${t.message}")
+        }
+        if (headerRead < 4 ||
+            header[0] != 0x50.toByte() ||
+            header[1] != 0x4B.toByte() ||
+            header[2] != 0x03.toByte() ||
+            header[3] != 0x04.toByte()
+        ) {
+            return V2PackValidationResult(false, "文件头校验失败（非标准 ZIP / .dxtheme 魔数 PK\\x03\\x04）")
+        }
+        val sha256 = md.digest().joinToString("") { "%02x".format(it) }
+
+        var manifestJsonText: String? = null
+        var entryCount = 0
+        var totalDecompressed = 0L
+        var iconCount = 0
+        var bubbleCount = 0
+        var fontCount = 0
+        var hasWallpaper = false
+        val seenEntries = HashSet<String>()
+
+        try {
+            ZipInputStream(file.inputStream().buffered()).use { zis ->
+                val buf = ByteArray(16384)
+                while (true) {
+                    val entry = zis.nextEntry ?: break
+                    entryCount++
+                    if (entryCount > MAX_V2_ZIP_ENTRIES) {
+                        return V2PackValidationResult(false, "压缩包条目数量超过安全上限 ($MAX_V2_ZIP_ENTRIES)")
+                    }
+                    val rawName = entry.name ?: ""
+                    val normalized = rawName.trimEnd('/')
+                    if (entry.isDirectory) {
+                        if (normalized.isNotEmpty()) {
+                            val dirErr = validateZipEntryPath(normalized, isDirectory = true)
+                            if (dirErr != null) return V2PackValidationResult(false, dirErr)
+                        }
+                        zis.closeEntry()
+                        continue
+                    }
+
+                    val pathErr = validateZipEntryPath(normalized, isDirectory = false)
+                    if (pathErr != null) return V2PackValidationResult(false, pathErr)
+                    if (!seenEntries.add(normalized)) {
+                        return V2PackValidationResult(false, "压缩包存在重复路径：$normalized")
+                    }
+
+                    val isManifest = normalized == "manifest.json"
+                    val manifestOut = if (isManifest) ByteArrayOutputStream() else null
+                    var entryBytes = 0L
+                    while (true) {
+                        val n = zis.read(buf)
+                        if (n <= 0) break
+                        entryBytes += n
+                        totalDecompressed += n
+                        if (totalDecompressed > MAX_V2_DECOMPRESSED_BYTES) {
+                            return V2PackValidationResult(false, "压缩包解压总大小超过 96MB 上限（疑似压缩炸弹）")
+                        }
+                        if (isManifest) {
+                            if (entryBytes > MAX_V2_MANIFEST_BYTES) {
+                                return V2PackValidationResult(false, "manifest.json 体积超过 512KB 上限")
+                            }
+                            manifestOut?.write(buf, 0, n)
+                        }
+                    }
+                    if (isManifest) {
+                        manifestJsonText = manifestOut?.toString(Charsets.UTF_8.name())
+                    }
+
+                    val lower = normalized.lowercase(java.util.Locale.ROOT)
+                    when {
+                        lower.startsWith("assets/icons/") &&
+                            (lower.endsWith(".png") || lower.endsWith(".webp") || lower.endsWith(".svg")) -> iconCount++
+                        lower.startsWith("assets/bubbles/") &&
+                            (lower.endsWith(".9.png") || lower.endsWith(".png") || lower.endsWith(".webp")) -> bubbleCount++
+                        lower.startsWith("assets/fonts/") &&
+                            (lower.endsWith(".ttf") || lower.endsWith(".otf") || lower.endsWith(".ttc")) -> fontCount++
+                        lower.startsWith("assets/wallpaper.") &&
+                            (lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".webp")) -> {
+                            hasWallpaper = true
+                        }
+                    }
+                    zis.closeEntry()
+                }
+            }
+        } catch (t: Throwable) {
+            return V2PackValidationResult(false, "ZIP 结构损坏或无法解压：${t.message}")
+        }
+
+        if (manifestJsonText.isNullOrBlank()) {
+            return V2PackValidationResult(false, "缺少必需的根目录 manifest.json 清单文件")
+        }
+
+        return try {
+            val root = JSONObject(manifestJsonText!!)
+            val mObj = root.optJSONObject("manifest") ?: root
+            val packId = mObj.optString("id", "").trim()
+            if (packId.isEmpty() || !V2_ID_REGEX.matches(packId)) {
+                return V2PackValidationResult(false, "manifest.json 中主题 id 不合法：$packId")
+            }
+            val packName = mObj.optString("name", "").trim()
+            if (packName.isEmpty() || packName.length > 64) {
+                return V2PackValidationResult(false, "manifest.json 缺少有效的主题名称 name")
+            }
+            val packVersion = mObj.optString("version", "1.0.0").trim().ifBlank { "1.0.0" }.take(32)
+            val engineSchema = mObj.optInt("engineSchema", root.optInt("engineSchema", 1))
+            if (engineSchema !in 1..2) {
+                return V2PackValidationResult(
+                    false,
+                    "不支持的 engineSchema=$engineSchema（仅支持 1..2）"
+                )
+            }
+            val takeoverMode = mObj.optString("takeoverMode", root.optString("takeoverMode", "skin"))
+                .trim()
+                .lowercase(java.util.Locale.ROOT)
+                .ifBlank { "skin" }
+            if (takeoverMode !in V2_ALLOWED_TAKEOVER_MODES) {
+                return V2PackValidationResult(
+                    false,
+                    "无效的 takeoverMode='$takeoverMode'（仅允许 skin / slot / headless）"
+                )
+            }
+
+            val assetsObj = root.optJSONObject("assets") ?: mObj.optJSONObject("assets")
+            if (assetsObj != null) {
+                if (!hasWallpaper && assetsObj.optString("wallpaper", "").trim().isNotEmpty()) {
+                    val wp = assetsObj.optString("wallpaper", "").trim()
+                    if (wp in seenEntries) hasWallpaper = true
+                }
+            }
+
+            val sizeKb = (sizeBytes / 1024L).coerceAtLeast(1L)
+            val summary = "校验通过 ✓ · $packName v$packVersion [$takeoverMode] · " +
+                "${sizeKb}KB · 图标 $iconCount / 气泡 $bubbleCount / 字体 $fontCount / 壁纸 ${if (hasWallpaper) "有" else "无"}"
+            V2PackValidationResult(
+                valid = true,
+                packId = packId,
+                packName = packName,
+                packVersion = packVersion,
+                takeoverMode = takeoverMode,
+                engineSchema = engineSchema,
+                sha256 = sha256,
+                sizeBytes = sizeBytes,
+                iconCount = iconCount,
+                bubbleCount = bubbleCount,
+                fontCount = fontCount,
+                hasWallpaper = hasWallpaper,
+                summary = summary
+            )
+        } catch (t: Throwable) {
+            V2PackValidationResult(false, "manifest.json 解析失败：${t.message}")
+        }
+    }
+
+    private fun validateZipEntryPath(path: String, isDirectory: Boolean): String? {
+        if (path.isBlank() || path.length > 180) return "压缩包包含非法空路径或超长路径：$path"
+        if (path.startsWith("/") || path.startsWith("\\")) return "安全拦截：禁止绝对路径（$path）"
+        if (path.contains('\\') || path.contains('\u0000') || path.contains(':')) {
+            return "安全拦截：路径包含非法字符（$path）"
+        }
+        val lower = path.lowercase(java.util.Locale.ROOT)
+        if (lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c")) {
+            return "安全拦截：禁止 URL 编码路径穿越（$path）"
+        }
+        val segments = path.split('/')
+        if (segments.size > 8) return "路径层级过深：$path"
+        for (seg in segments) {
+            if (seg.isEmpty() || seg == "." || seg == "..") {
+                return "安全拦截：禁止路径穿越 ..（$path）"
+            }
+            if (seg.any { it.code < 0x20 }) {
+                return "安全拦截：路径含控制字符（$path）"
+            }
+        }
+        if (!isDirectory) {
+            val fileName = segments.last()
+            val ext = fileName.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT)
+            if (ext in V2_FORBIDDEN_EXTS) {
+                return "安全拦截：V2 主题包禁止携带可执行/脚本文件（.$ext：$path）"
+            }
+        }
+        return null
+    }
+
+    private fun commitValidatedV2TempFile(ctx: Context, tmpFile: File): V2PackValidationResult {
+        val check = validateV2ZipFile(tmpFile)
+        if (!check.valid) {
+            tmpFile.delete()
+            return check
+        }
+
+        val destZip = resolveV2ActiveZipFile(ctx)
+        if (destZip.exists()) destZip.delete()
+        if (!tmpFile.renameTo(destZip)) {
+            tmpFile.copyTo(destZip, overwrite = true)
+            tmpFile.delete()
+        }
+
+        val now = System.currentTimeMillis()
+        val state = V2PackState(
+            installed = true,
+            enabled = true,
+            packId = check.packId,
+            packName = check.packName,
+            packVersion = check.packVersion,
+            takeoverMode = check.takeoverMode,
+            sha256 = check.sha256,
+            sizeBytes = check.sizeBytes,
+            importedAt = now,
+            trippedReason = "",
+            trippedAt = 0L,
+            clearTripSeq = now,
+            iconCount = check.iconCount,
+            bubbleCount = check.bubbleCount,
+            fontCount = check.fontCount,
+            hasWallpaper = check.hasWallpaper
+        )
+        writeRootJson(resolveV2StateFile(ctx), state.toJson())
+        mirrorV2StateToExternal(destZip, state, clearTripFiles = true)
+        return check
+    }
+
+    fun importV2PackFromFile(context: Context, file: File): V2PackValidationResult = synchronized(lock) {
+        if (!file.isFile || !file.canRead()) {
+            return V2PackValidationResult(false, "所选 V2 压缩包不存在或无权限读取：${file.name}")
+        }
+        val sizeBytes = file.length()
+        if (sizeBytes > MAX_V2_ZIP_BYTES) {
+            val mb = String.format(java.util.Locale.ROOT, "%.1f", sizeBytes / (1024.0 * 1024.0))
+            return V2PackValidationResult(false, "V2 主题包超出 40MB 安全上限（当前 ${mb}MB）")
+        }
+        val dir = resolveV2Dir(context)
+        val tmpFile = File(dir, "import_${System.nanoTime()}.tmp")
+        try {
+            var total = 0L
+            file.inputStream().use { input ->
+                FileOutputStream(tmpFile).use { fos ->
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_V2_ZIP_BYTES) {
+                            return V2PackValidationResult(false, "V2 压缩包超出 40MB 上限，已拒绝导入")
+                        }
+                        fos.write(buf, 0, n)
+                    }
+                    fos.flush()
+                }
+            }
+            commitValidatedV2TempFile(context, tmpFile)
+        } catch (t: Throwable) {
+            try { tmpFile.delete() } catch (_: Throwable) {}
+            V2PackValidationResult(false, "导入 V2 主题包失败：${t.message}")
+        } finally {
+            if (tmpFile.exists()) {
+                try { tmpFile.delete() } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    fun importV2PackFromUri(ctx: Context, uri: Uri): V2PackValidationResult = synchronized(lock) {
+        val dir = resolveV2Dir(ctx)
+        val tmpFile = File(dir, "import_${System.nanoTime()}.tmp")
+        try {
+            val ins: InputStream = ctx.contentResolver.openInputStream(uri)
+                ?: return V2PackValidationResult(false, "无法打开所选文件流")
+            var total = 0L
+            ins.use { input ->
+                FileOutputStream(tmpFile).use { fos ->
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_V2_ZIP_BYTES) {
+                            return V2PackValidationResult(false, "V2 压缩包超出 40MB 上限，已拒绝导入")
+                        }
+                        fos.write(buf, 0, n)
+                    }
+                    fos.flush()
+                }
+            }
+            commitValidatedV2TempFile(ctx, tmpFile)
+        } catch (t: Throwable) {
+            try { tmpFile.delete() } catch (_: Throwable) {}
+            V2PackValidationResult(false, "导入 V2 主题包失败：${t.message}")
+        } finally {
+            if (tmpFile.exists()) {
+                try { tmpFile.delete() } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    fun readV2PackState(ctx: Context): V2PackState = synchronized(lock) {
+        val stateFile = resolveV2StateFile(ctx)
+        val zipFile = resolveV2ActiveZipFile(ctx)
+        if (!stateFile.isFile || !zipFile.isFile) {
+            return V2PackState(installed = false)
+        }
+        val obj = readRootJson(stateFile)
+        var trippedReason = obj.optString("trippedReason", "")
+        var trippedAt = obj.optLong("trippedAt", 0L)
+        val clearTripSeq = obj.optLong("clearTripSeq", 0L)
+        var runtimeDiag = ""
+
+        resolveReadableExternalV2Dir()?.let { extDir ->
+            try {
+                val tripFile = File(extDir, "v2_tripped.json")
+                if (tripFile.isFile) {
+                    val tObj = JSONObject(tripFile.readText(Charsets.UTF_8))
+                    if (tObj.optBoolean("tripped", false)) {
+                        val extTs = tObj.optLong("ts", 0L)
+                        if (extTs >= clearTripSeq) {
+                            trippedReason = tObj.optString("reason", "连续两次启动未稳定，已自动熔断并回退默认 DL-UI")
+                            trippedAt = extTs
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            try {
+                val diagFile = File(extDir, "v2_runtime_diag.json")
+                if (diagFile.isFile) {
+                    val dObj = JSONObject(diagFile.readText(Charsets.UTF_8))
+                    runtimeDiag = dObj.optString("summary", "")
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        V2PackState(
+            installed = true,
+            enabled = obj.optBoolean("enabled", true),
+            packId = obj.optString("packId", ""),
+            packName = obj.optString("packName", obj.optString("packId", "")),
+            packVersion = obj.optString("packVersion", "1.0.0"),
+            takeoverMode = obj.optString("takeoverMode", "skin"),
+            sha256 = obj.optString("sha256", ""),
+            sizeBytes = obj.optLong("sizeBytes", zipFile.length()),
+            importedAt = obj.optLong("importedAt", zipFile.lastModified()),
+            trippedReason = trippedReason,
+            trippedAt = trippedAt,
+            clearTripSeq = clearTripSeq,
+            iconCount = obj.optInt("iconCount", 0),
+            bubbleCount = obj.optInt("bubbleCount", 0),
+            fontCount = obj.optInt("fontCount", 0),
+            hasWallpaper = obj.optBoolean("hasWallpaper", false),
+            runtimeDiagSummary = runtimeDiag
+        )
+    }
+
+    fun setV2PackEnabled(ctx: Context, enabled: Boolean): Boolean = synchronized(lock) {
+        val cur = readV2PackState(ctx)
+        if (!cur.installed) return false
+        val now = System.currentTimeMillis()
+        val next = cur.copy(
+            enabled = enabled,
+            trippedReason = if (enabled) "" else cur.trippedReason,
+            trippedAt = if (enabled) 0L else cur.trippedAt,
+            clearTripSeq = if (enabled) now else cur.clearTripSeq
+        )
+        val ok = writeRootJson(resolveV2StateFile(ctx), next.toJson())
+        mirrorV2StateToExternal(resolveV2ActiveZipFile(ctx), next, clearTripFiles = enabled)
+        ok
+    }
+
+    fun clearV2Trip(ctx: Context): Boolean = synchronized(lock) {
+        val cur = readV2PackState(ctx)
+        if (!cur.installed) return false
+        val now = System.currentTimeMillis()
+        val next = cur.copy(
+            trippedReason = "",
+            trippedAt = 0L,
+            clearTripSeq = now
+        )
+        val ok = writeRootJson(resolveV2StateFile(ctx), next.toJson())
+        mirrorV2StateToExternal(resolveV2ActiveZipFile(ctx), next, clearTripFiles = true)
+        ok
+    }
+
+    fun reportV2Trip(
+        ctx: Context,
+        packId: String,
+        packName: String,
+        reason: String,
+        ts: Long
+    ): Boolean = synchronized(lock) {
+        val cur = readV2PackState(ctx)
+        if (!cur.installed) return false
+        val effectiveTs = if (ts > 0L) ts else System.currentTimeMillis()
+        if (effectiveTs < cur.clearTripSeq) return false
+        val next = cur.copy(
+            packId = packId.ifBlank { cur.packId },
+            packName = packName.ifBlank { cur.packName },
+            trippedReason = reason.ifBlank { "连续两次启动未稳定，已自动熔断并回退默认 DL-UI" },
+            trippedAt = effectiveTs
+        )
+        writeRootJson(resolveV2StateFile(ctx), next.toJson())
+    }
+
+    fun removeV2Pack(ctx: Context): Boolean = synchronized(lock) {
+        val zipFile = resolveV2ActiveZipFile(ctx)
+        val stateFile = resolveV2StateFile(ctx)
+        runCatching { if (zipFile.exists()) zipFile.delete() }
+        runCatching { if (stateFile.exists()) stateFile.delete() }
+        resolveExternalV2Dir()?.let { extDir ->
+            for (name in listOf("active_v2.zip", "v2_meta.json", "v2_tripped.json", "v2_boot_guard.json")) {
+                runCatching { File(extDir, name).delete() }
+            }
+        }
+        true
+    }
+
+    private fun mirrorV2StateToExternal(
+        activeZip: File,
+        state: V2PackState,
+        clearTripFiles: Boolean
+    ) {
+        val extDir = resolveExternalV2Dir() ?: return
+        try {
+            if (activeZip.isFile) {
+                val dstZip = File(extDir, "active_v2.zip")
+                val tmpZip = File(extDir, "active_v2.zip.tmp")
+                activeZip.copyTo(tmpZip, overwrite = true)
+                if (!tmpZip.renameTo(dstZip)) {
+                    tmpZip.copyTo(dstZip, overwrite = true)
+                    tmpZip.delete()
+                }
+            }
+            val meta = JSONObject()
+                .put("enabled", state.enabled)
+                .put("packId", state.packId)
+                .put("packName", state.packName)
+                .put("packVersion", state.packVersion)
+                .put("takeoverMode", state.takeoverMode)
+                .put("sha256", state.sha256)
+                .put("sizeBytes", state.sizeBytes)
+                .put("importedAt", state.importedAt)
+                .put("clearTripSeq", state.clearTripSeq)
+                .put("source", "lsposed_app")
+            writeRootJson(File(extDir, "v2_meta.json"), meta)
+            if (clearTripFiles) {
+                runCatching { File(extDir, "v2_tripped.json").delete() }
+                runCatching { File(extDir, "v2_boot_guard.json").delete() }
+            }
+        } catch (_: Throwable) {
         }
     }
 }

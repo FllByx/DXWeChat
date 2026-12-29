@@ -17,6 +17,46 @@ class Diagnostics(
     private val moduleVersion: String,
     private val frameworkLabel: String = "API 102"
 ) {
+
+    enum class FeatureReadiness(val displayLabel: String, val countsAsReady: Boolean) {
+
+        ACTIVE("已激活", true),
+
+        DISABLED("就绪(未开启)", true),
+
+        NO_ANCHOR_NEEDED("无需锚点", true),
+
+        NO_TARGETS_LOADED("未加载目标库", false),
+
+        ZERO_HOOKS("空挂钩异常", false),
+
+        MISSING_ANCHOR("缺失锚点", false),
+
+        FAILED("熔断/异常", false);
+
+        companion object {
+
+            fun infer(
+                enabled: Boolean,
+                applied: Boolean,
+                requiredTotal: Int,
+                requiredResolved: Int,
+                statusLabel: String,
+                failure: String?,
+                hookCount: Int = -1
+            ): FeatureReadiness = when {
+                statusLabel.contains("空挂钩") -> ZERO_HOOKS
+                !failure.isNullOrBlank() || statusLabel.contains("熔断") || statusLabel.contains("异常") -> FAILED
+                statusLabel.contains("未加载") -> NO_TARGETS_LOADED
+                statusLabel.contains("无需锚点") -> NO_ANCHOR_NEEDED
+                (requiredTotal > 0 && requiredResolved < requiredTotal) || statusLabel.contains("缺失") -> MISSING_ANCHOR
+                enabled && applied && hookCount == 0 -> ZERO_HOOKS
+                enabled && applied -> ACTIVE
+                else -> DISABLED
+            }
+        }
+    }
+
     data class FeatureHealth(
         val featureKey: String,
         val displayName: String,
@@ -25,8 +65,21 @@ class Diagnostics(
         val requiredTotal: Int,
         val requiredResolved: Int,
         val statusLabel: String,
-        val failure: String?
-    )
+        val failure: String?,
+        val readiness: FeatureReadiness = FeatureReadiness.infer(
+            enabled = enabled,
+            applied = applied,
+            requiredTotal = requiredTotal,
+            requiredResolved = requiredResolved,
+            statusLabel = statusLabel,
+            failure = failure
+        ),
+        val hookCount: Int = 0
+    ) {
+
+        val isReady: Boolean
+            get() = readiness.countsAsReady && failure == null
+    }
 
     data class Report(
         val generatedAtMs: Long,
@@ -41,8 +94,34 @@ class Diagnostics(
         val recoveries: List<FeatureState.RecoveryEvent>,
         val countsByStatus: Map<AnchorStatus, Int>
     ) {
+
+        val isTargetCatalogEmpty: Boolean
+            get() = anchors.isEmpty()
+
+        val activeFeatureCount: Int
+            get() = features.count { it.readiness == FeatureReadiness.ACTIVE && it.failure == null }
+
+        val zeroHookFeatureCount: Int
+            get() = features.count { it.readiness == FeatureReadiness.ZERO_HOOKS }
+
         val featureAnchorsResolvedCount: Int
-            get() = features.count { it.requiredResolved == it.requiredTotal && it.failure == null }
+            get() = features.count { f ->
+                when (f.readiness) {
+                    FeatureReadiness.NO_TARGETS_LOADED,
+                    FeatureReadiness.ZERO_HOOKS,
+                    FeatureReadiness.MISSING_ANCHOR,
+                    FeatureReadiness.FAILED -> false
+                    FeatureReadiness.NO_ANCHOR_NEEDED -> f.failure == null
+                    FeatureReadiness.ACTIVE,
+                    FeatureReadiness.DISABLED -> {
+                        if (isTargetCatalogEmpty && f.requiredTotal == 0) {
+                            false
+                        } else {
+                            f.requiredResolved == f.requiredTotal && f.failure == null
+                        }
+                    }
+                }
+            }
 
         fun toJson(): JSONObject {
             val countsObj = JSONObject()
@@ -51,7 +130,7 @@ class Diagnostics(
             }
 
             val anchorsArr = JSONArray()
-            if (true) {
+            if (BuildConfig.DX_SENSITIVE_LOG) {
                 for (a in anchors) {
                     val candArr = JSONArray()
                     a.candidates.forEach { candArr.put(it) }
@@ -79,6 +158,8 @@ class Diagnostics(
                         .put("name", f.displayName)
                         .put("enabled", f.enabled)
                         .put("applied", f.applied)
+                        .put("hookCount", f.hookCount)
+                        .put("readiness", f.readiness.name)
                         .put("requiredTotal", f.requiredTotal)
                         .put("requiredResolved", f.requiredResolved)
                         .put("status", f.statusLabel)
@@ -115,7 +196,10 @@ class Diagnostics(
                     JSONObject()
                         .put("featuresTotal", features.size)
                         .put("featuresReady", featureAnchorsResolvedCount)
+                        .put("featuresActive", activeFeatureCount)
+                        .put("featuresZeroHooks", zeroHookFeatureCount)
                         .put("anchorsTotal", anchors.size)
+                        .put("targetCatalogEmpty", isTargetCatalogEmpty)
                         .put("counts", countsObj)
                 )
                 .put("recoveries", recArr)
@@ -134,9 +218,12 @@ class Diagnostics(
                 sb.appendLine("当前 DEX 库: $dexProfileLabel")
             }
             sb.appendLine("目标宿主: $hostPackage $hostVersionName ($hostVersionCode)")
+            if (isTargetCatalogEmpty) {
+                sb.appendLine("[告警] 锚点目标库为空 (anchorsTotal=0)，依赖锚点的功能均处于未加载目标库状态！")
+            }
             sb.appendLine(
-                "功能就绪: $featureAnchorsResolvedCount / ${features.size} 项 | " +
-                    "锚点统计: " +
+                "功能就绪: $featureAnchorsResolvedCount / ${features.size} 项 (已激活=$activeFeatureCount, 空挂钩异常=$zeroHookFeatureCount) | " +
+                    "锚点统计 (total=${anchors.size}): " +
                     "RESOLVED=${countsByStatus[AnchorStatus.RESOLVED] ?: 0}, " +
                     "DEGRADED=${countsByStatus[AnchorStatus.RESOLVED_DEGRADED] ?: 0}, " +
                     "AMBIGUOUS=${countsByStatus[AnchorStatus.AMBIGUOUS] ?: 0}, " +
@@ -156,14 +243,15 @@ class Diagnostics(
             sb.appendLine("[功能体检明细 (${features.size})]")
             for (f in features) {
                 val sw = if (f.enabled) "ON" else "OFF"
+                val hooksPart = if (f.enabled || f.hookCount > 0) ", hooks=${f.hookCount}" else ""
                 val fail = if (f.failure != null) " | 异常: ${f.failure}" else ""
                 sb.appendLine(
-                    "- ${f.featureKey} (${f.displayName}): ${f.statusLabel} " +
-                        "[开关=$sw, 必选锚点=${f.requiredResolved}/${f.requiredTotal}]$fail"
+                    "- ${f.featureKey} (${f.displayName}): ${f.statusLabel} [${f.readiness.name}] " +
+                        "[开关=$sw$hooksPart, 必选锚点=${f.requiredResolved}/${f.requiredTotal}]$fail"
                 )
             }
 
-            if (true) {
+            if (BuildConfig.DX_SENSITIVE_LOG) {
                 sb.appendLine()
                 sb.appendLine("[锚点解析明细 (${anchors.size})]")
                 for (a in anchors) {

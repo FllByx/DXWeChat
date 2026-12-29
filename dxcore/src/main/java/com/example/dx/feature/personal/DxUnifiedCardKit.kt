@@ -1,43 +1,678 @@
 package com.example.dx.feature.personal
 
 import android.app.Activity
+import android.app.Dialog
+import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import com.example.dx.feature.globalBg.MaterialMonetScheme
 import com.example.dx.feature.globalBg.MinusOneFlipCardView
 import com.example.dx.feature.globalBg.WeChatRealDataProvider
 import com.example.dx.infra.DxConfig
+import com.example.dx.infra.DxFontManager
 import com.example.dx.infra.PrivacyBlurEngine
 import com.example.dx.ui.DotLineGlyph
 import com.example.dx.ui.DotLineIconView
 import com.example.dx.ui.SettingsEntry
 import com.example.dx.ui.components.DotLineNumberFlowView
+import com.example.dx.ui.panel.MiuiPalette
+import com.example.dx.ui.panel.MiuiWidgets
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 internal object DxUnifiedCardKit {
 
-    private fun withAlpha(color: Int, alpha: Int): Int =
+    internal data class UnifiedCardMeta(
+        val id: String,
+        val title: String,
+        val description: String,
+        val glyph: DotLineGlyph,
+        val isMinusOneOrigin: Boolean
+    )
+
+    internal val CARD_CATALOG: List<UnifiedCardMeta> = listOf(
+        UnifiedCardMeta(
+            id = DxConfig.M1_CARD_FLIP,
+            title = "天气与收支翻折卡",
+            description = "实时气温曲线 ⇄ 近 7 日微信收支双曲线",
+            glyph = DotLineGlyph.LOCATION_PIN,
+            isMinusOneOrigin = true
+        ),
+        UnifiedCardMeta(
+            id = DxConfig.M1_CARD_WALLET,
+            title = "微信资产卡片",
+            description = "零钱与零钱通余额概览 · 一键隐私遮罩",
+            glyph = DotLineGlyph.CARD,
+            isMinusOneOrigin = true
+        ),
+        UnifiedCardMeta(
+            id = DxConfig.M1_CARD_QUICK_RAIL,
+            title = "高频快捷栏",
+            description = "扫一扫 · 收付款 · 发起群聊 · 添加朋友",
+            glyph = DotLineGlyph.SCAN,
+            isMinusOneOrigin = true
+        ),
+        UnifiedCardMeta(
+            id = DxConfig.M1_CARD_MOMENTS_DX,
+            title = "朋友圈与 DX 入口",
+            description = "朋友圈动态速览与 DX 外观功能入口",
+            glyph = DotLineGlyph.DISCOVER,
+            isMinusOneOrigin = true
+        ),
+        UnifiedCardMeta(
+            id = DxConfig.M1_CARD_UTILITY_GRID,
+            title = "实用工具矩阵",
+            description = "收藏 · 卡包 · 表情 · 视频号 · 服务 · 设置",
+            glyph = DotLineGlyph.FEATURES,
+            isMinusOneOrigin = true
+        ),
+        UnifiedCardMeta(
+            id = DxConfig.ME_HUB_CARD_SCHEDULE,
+            title = "今日课程表",
+            description = "当前与下节课程提醒 · 支持教务与文件导入",
+            glyph = DotLineGlyph.OFFICIAL_ACCOUNTS,
+            isMinusOneOrigin = false
+        ),
+        UnifiedCardMeta(
+            id = DxConfig.ME_HUB_CARD_PICKUP,
+            title = "快递取件码",
+            description = "驿站与快递柜包裹取件码 · 支持一键核销",
+            glyph = DotLineGlyph.FAVORITE,
+            isMinusOneOrigin = false
+        ),
+        UnifiedCardMeta(
+            id = DxConfig.ME_HUB_CARD_ANNIVERSARY,
+            title = "纪念日倒数",
+            description = "重要日期、考试倒数与农历生日循环提醒",
+            glyph = DotLineGlyph.STAR,
+            isMinusOneOrigin = false
+        ),
+        UnifiedCardMeta(
+            id = DxConfig.ME_HUB_CARD_NOTES,
+            title = "极简随记",
+            description = "本地离线便签、置顶备忘与日历标签检索",
+            glyph = DotLineGlyph.NOTE,
+            isMinusOneOrigin = false
+        )
+    )
+
+    internal fun withAlpha(color: Int, alpha: Int): Int =
         ((alpha.coerceIn(0, 255)) shl 24) or (color and 0x00FFFFFF)
 
-    private fun roundBg(fill: Int, radiusPx: Float, strokeColor: Int = Color.TRANSPARENT, strokePx: Int = 0): GradientDrawable =
-        GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = radiusPx
-            setColor(fill)
-            if (strokePx > 0 && strokeColor != Color.TRANSPARENT) setStroke(strokePx, strokeColor)
+    internal fun resolveCardRadiusDp(config: DxConfig?): Int =
+        (config?.getGlobalCardRadiusDp() ?: 18).coerceIn(0, 36)
+
+    internal fun resolveCardSurfaceColor(scheme: MaterialMonetScheme, config: DxConfig?): Int {
+        val pct = (config?.getMomentsCardOpacityPct() ?: 88).coerceIn(0, 100)
+        val alpha = ((pct * 255) / 100).coerceIn(0, 255)
+        return withAlpha(scheme.cardSurface, alpha)
+    }
+
+    internal fun resolveDotLineStrokeColor(scheme: MaterialMonetScheme, config: DxConfig?): Int {
+        val lvl = (config?.getDotLineStrokeLevel() ?: 1).coerceIn(0, 2)
+        val alpha = when (lvl) {
+            0 -> if (scheme.isDark) 0x48 else 0x58
+            2 -> if (scheme.isDark) 0xD2 else 0xE6
+            else -> if (scheme.isDark) 0xA8 else 0xC8
         }
+        return withAlpha(scheme.outlineVariant, alpha)
+    }
+
+    internal fun resolveDotLineStrokePx(dp: Float, config: DxConfig?): Int {
+        val lvl = (config?.getDotLineStrokeLevel() ?: 1).coerceIn(0, 2)
+        val wDp = when (lvl) {
+            0 -> 0.7f
+            2 -> 1.35f
+            else -> 1.0f
+        }
+        return max(1, (wDp * dp).roundToInt())
+    }
+
+    internal fun roundBg(
+        fill: Int,
+        radiusPx: Float,
+        strokeColor: Int = Color.TRANSPARENT,
+        strokePx: Int = 0
+    ): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = radiusPx
+        setColor(fill)
+        if (strokePx > 0 && Color.alpha(strokeColor) > 0) setStroke(strokePx, strokeColor)
+    }
+
+    fun showUnifiedCardPickerDialog(
+        activity: Activity,
+        title: String,
+        subtitle: String,
+        scheme: MaterialMonetScheme,
+        config: DxConfig?,
+        initialSelectedIds: Set<String>,
+        onApply: (Set<String>) -> Unit
+    ) {
+        try {
+            val dp = activity.resources.displayMetrics.density
+            val uiScale = (config?.uiScaleFactor() ?: 1f).coerceIn(0.85f, 1.18f)
+            fun px(v: Float): Int = (v * dp + 0.5f).roundToInt()
+
+            val palette = MiuiPalette.fromMonet(scheme)
+            val strokeColor = resolveDotLineStrokeColor(scheme, config)
+            val strokePx = max(1, (1.0f * dp).roundToInt())
+            val selectedIds = LinkedHashSet<String>(initialSelectedIds)
+            val totalCount = CARD_CATALOG.size
+
+            val dialog = Dialog(activity)
+            dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+            dialog.setCanceledOnTouchOutside(true)
+
+            val sheetSurface = scheme.cardSurface
+            val root = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundBg(sheetSurface, px(24f).toFloat(), strokeColor, strokePx)
+                setPadding(px(18f), px(18f), px(18f), px(16f))
+            }
+
+            val headerRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(px(2f), 0, px(2f), px(12f))
+            }
+            val titleCol = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = px(10f)
+                }
+            }
+            val titleLine = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            titleLine.addView(View(activity).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(scheme.primary)
+                }
+                layoutParams = LinearLayout.LayoutParams(px(6f), px(6f)).apply {
+                    marginEnd = px(8f)
+                }
+            })
+            titleLine.addView(TextView(activity).apply {
+                text = title
+                textSize = 17f * uiScale
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(scheme.onSurface)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                includeFontPadding = false
+            })
+            titleCol.addView(titleLine)
+            titleCol.addView(TextView(activity).apply {
+                text = subtitle
+                textSize = 11.5f * uiScale
+                setTextColor(scheme.onSurfaceVariant)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                includeFontPadding = false
+                setPadding(px(14f), px(4f), 0, 0)
+            })
+            headerRow.addView(titleCol)
+
+            val countPill = TextView(activity).apply {
+                textSize = 11f * uiScale
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(scheme.onPrimaryContainer)
+                includeFontPadding = false
+                setPadding(px(10f), px(5f), px(10f), px(5f))
+                background = roundBg(
+                    scheme.primaryContainer,
+                    999f * dp,
+                    withAlpha(scheme.primary, if (scheme.isDark) 0x70 else 0x45),
+                    strokePx
+                )
+            }
+            fun updateCountPill() {
+                countPill.text = "已选 ${selectedIds.size} / $totalCount"
+            }
+            updateCountPill()
+            headerRow.addView(countPill)
+            root.addView(headerRow)
+
+            root.addView(View(activity).apply {
+                setBackgroundColor(withAlpha(strokeColor, 0x90))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, max(1, (0.8f * dp).toInt())).apply {
+                    bottomMargin = px(10f)
+                }
+            })
+
+            val listCol = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+
+            fun addSectionHeader(label: String, topMarginDp: Float) {
+                val secRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        topMargin = px(topMarginDp)
+                        bottomMargin = px(7f)
+                    }
+                }
+                secRow.addView(View(activity).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(scheme.onSurfaceVariant)
+                    }
+                    layoutParams = LinearLayout.LayoutParams(px(4f), px(4f)).apply {
+                        marginEnd = px(6f)
+                    }
+                })
+                secRow.addView(TextView(activity).apply {
+                    text = label
+                    textSize = 11f * uiScale
+                    letterSpacing = 0.06f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(scheme.onSurfaceVariant)
+                    includeFontPadding = false
+                })
+                secRow.addView(View(activity).apply {
+                    setBackgroundColor(withAlpha(strokeColor, 0x65))
+                    layoutParams = LinearLayout.LayoutParams(0, max(1, (0.75f * dp).toInt()), 1f).apply {
+                        marginStart = px(8f)
+                    }
+                })
+                listCol.addView(secRow)
+            }
+
+            fun addCardOptionRow(meta: UnifiedCardMeta) {
+                var isSelected = meta.id in selectedIds
+                val row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(px(11f), px(10f), px(12f), px(10f))
+                    isClickable = true
+                    isFocusable = true
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        bottomMargin = px(7f)
+                    }
+                }
+
+                val iconWrap = FrameLayout(activity).apply {
+                    layoutParams = LinearLayout.LayoutParams(px(36f), px(36f)).apply {
+                        marginEnd = px(11f)
+                    }
+                }
+                val iconView = DotLineIconView(activity, meta.glyph, scheme.onSurfaceVariant).apply {
+                    layoutParams = FrameLayout.LayoutParams(px(18f), px(18f), Gravity.CENTER)
+                }
+                iconWrap.addView(iconView)
+
+                val textCol = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginEnd = px(10f)
+                    }
+                }
+                val titleTv = TextView(activity).apply {
+                    text = meta.title
+                    textSize = 13.5f * uiScale
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(scheme.onSurface)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    includeFontPadding = false
+                }
+                val descTv = TextView(activity).apply {
+                    text = meta.description
+                    textSize = 11f * uiScale
+                    setTextColor(scheme.onSurfaceVariant)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    includeFontPadding = false
+                    setPadding(0, px(3f), 0, 0)
+                }
+                textCol.addView(titleTv)
+                textCol.addView(descTv)
+
+                val checkBadge = DotLineCheckCapsuleView(activity, scheme).apply {
+                    layoutParams = LinearLayout.LayoutParams(px(24f), px(24f))
+                }
+
+                fun syncRowVisuals() {
+                    val rowFill = if (isSelected) {
+                        withAlpha(scheme.primaryContainer, if (scheme.isDark) 0xB8 else 0xB0)
+                    } else {
+                        withAlpha(scheme.searchPillSurface, if (scheme.isDark) 0x90 else 0xB8)
+                    }
+                    val rowStroke = if (isSelected) {
+                        withAlpha(scheme.primary, if (scheme.isDark) 0xAA else 0x85)
+                    } else {
+                        withAlpha(strokeColor, 0x88)
+                    }
+                    row.background = roundBg(rowFill, px(14f).toFloat(), rowStroke, strokePx)
+                    iconWrap.background = roundBg(
+                        if (isSelected) scheme.primary else sheetSurface,
+                        px(10.5f).toFloat(),
+                        if (isSelected) Color.TRANSPARENT else withAlpha(strokeColor, 0xA0),
+                        if (isSelected) 0 else strokePx
+                    )
+                    iconView.setIconColor(if (isSelected) scheme.onPrimary else scheme.onSurfaceVariant)
+                    checkBadge.setChecked(isSelected)
+                }
+                syncRowVisuals()
+
+                row.setOnTouchListener { target, ev ->
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            target.animate().cancel()
+                            target.animate().scaleX(0.985f).scaleY(0.985f)
+                                .setDuration(75L).setInterpolator(DecelerateInterpolator(1.6f)).start()
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            target.animate().cancel()
+                            target.animate().scaleX(1f).scaleY(1f)
+                                .setDuration(140L).setInterpolator(PathInterpolator(0.22f, 1.2f, 0.36f, 1f)).start()
+                        }
+                    }
+                    false
+                }
+                row.setOnClickListener {
+                    isSelected = !isSelected
+                    if (isSelected) selectedIds.add(meta.id) else selectedIds.remove(meta.id)
+                    syncRowVisuals()
+                    updateCountPill()
+                    try {
+                        row.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    } catch (_: Throwable) {
+                    }
+                }
+
+                row.addView(iconWrap)
+                row.addView(textCol)
+                row.addView(checkBadge)
+                listCol.addView(row)
+            }
+
+            addSectionHeader("负一屏模块", topMarginDp = 2f)
+            CARD_CATALOG.filter { it.isMinusOneOrigin }.forEach { addCardOptionRow(it) }
+
+            addSectionHeader("个人空间模块", topMarginDp = 6f)
+            CARD_CATALOG.filter { !it.isMinusOneOrigin }.forEach { addCardOptionRow(it) }
+
+            val maxScrollH = (activity.resources.displayMetrics.heightPixels * 0.56f).toInt()
+            val scroll = ScrollView(activity).apply {
+                isVerticalScrollBarEnabled = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxScrollH)
+                addView(listCol)
+            }
+            root.addView(scroll)
+
+            root.addView(View(activity).apply {
+                setBackgroundColor(withAlpha(strokeColor, 0x90))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, max(1, (0.8f * dp).toInt())).apply {
+                    topMargin = px(10f)
+                    bottomMargin = px(12f)
+                }
+            })
+
+            val footerRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val cancelBtn = TextView(activity).apply {
+                text = "取消"
+                textSize = 13.5f * uiScale
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setTextColor(scheme.onSurface)
+                setPadding(px(14f), px(11f), px(14f), px(11f))
+                background = roundBg(scheme.searchPillSurface, 999f * dp, strokeColor, strokePx)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = px(10f)
+                }
+                setOnClickListener { dialog.dismiss() }
+            }
+            val applyBtn = TextView(activity).apply {
+                text = "应用变更"
+                textSize = 13.5f * uiScale
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setTextColor(scheme.onPrimary)
+                setPadding(px(14f), px(11f), px(14f), px(11f))
+                background = MiuiWidgets.rippleRoundedBg(scheme.primary, palette.ripple, 999f * dp)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.45f)
+                setOnClickListener {
+                    dialog.dismiss()
+                    onApply(LinkedHashSet(selectedIds))
+                }
+            }
+            footerRow.addView(cancelBtn)
+            footerRow.addView(applyBtn)
+            root.addView(footerRow)
+
+            DxFontManager.applyToViewTree(root)
+
+            dialog.setContentView(root)
+            dialog.window?.apply {
+                setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                setDimAmount(0.44f)
+                val dm = activity.resources.displayMetrics
+                val targetW = min((dm.widthPixels * 0.92f).toInt(), (430f * dp).toInt())
+                setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT)
+                setGravity(Gravity.CENTER)
+            }
+            dialog.show()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun showDotLineChoiceDialog(
+        activity: Activity,
+        title: String,
+        subtitle: String,
+        scheme: MaterialMonetScheme,
+        config: DxConfig?,
+        options: List<Triple<DotLineGlyph, String, String>>,
+        onSelected: (Int) -> Unit
+    ) {
+        try {
+            val dp = activity.resources.displayMetrics.density
+            val uiScale = (config?.uiScaleFactor() ?: 1f).coerceIn(0.85f, 1.18f)
+            fun px(v: Float): Int = (v * dp + 0.5f).roundToInt()
+
+            val strokeColor = resolveDotLineStrokeColor(scheme, config)
+            val strokePx = max(1, (1.0f * dp).roundToInt())
+
+            val dialog = Dialog(activity)
+            dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+            dialog.setCanceledOnTouchOutside(true)
+
+            val root = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundBg(scheme.cardSurface, px(24f).toFloat(), strokeColor, strokePx)
+                setPadding(px(18f), px(18f), px(18f), px(16f))
+            }
+
+            val titleLine = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            titleLine.addView(View(activity).apply {
+                background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(scheme.primary) }
+                layoutParams = LinearLayout.LayoutParams(px(6f), px(6f)).apply { marginEnd = px(8f) }
+            })
+            titleLine.addView(TextView(activity).apply {
+                text = title
+                textSize = 16.5f * uiScale
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(scheme.onSurface)
+                includeFontPadding = false
+            })
+            root.addView(titleLine)
+            if (subtitle.isNotBlank()) {
+                root.addView(TextView(activity).apply {
+                    text = subtitle
+                    textSize = 11.5f * uiScale
+                    setTextColor(scheme.onSurfaceVariant)
+                    setPadding(px(14f), px(4f), 0, px(12f))
+                })
+            }
+
+            options.forEachIndexed { idx, (glyph, label, desc) ->
+                val itemRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(px(12f), px(12f), px(12f), px(12f))
+                    background = roundBg(
+                        withAlpha(scheme.searchPillSurface, if (scheme.isDark) 0x98 else 0xC4),
+                        px(15f).toFloat(),
+                        withAlpha(strokeColor, 0x95),
+                        strokePx
+                    )
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = px(8f) }
+                    setOnClickListener {
+                        dialog.dismiss()
+                        onSelected(idx)
+                    }
+                }
+                itemRow.addView(FrameLayout(activity).apply {
+                    background = roundBg(scheme.primaryContainer, px(11f).toFloat())
+                    layoutParams = LinearLayout.LayoutParams(px(36f), px(36f)).apply { marginEnd = px(11f) }
+                    addView(DotLineIconView(activity, glyph, scheme.onPrimaryContainer).apply {
+                        layoutParams = FrameLayout.LayoutParams(px(18f), px(18f), Gravity.CENTER)
+                    })
+                })
+                val col = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                col.addView(TextView(activity).apply {
+                    text = label
+                    textSize = 13.5f * uiScale
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(scheme.onSurface)
+                })
+                if (desc.isNotBlank()) {
+                    col.addView(TextView(activity).apply {
+                        text = desc
+                        textSize = 11f * uiScale
+                        setTextColor(scheme.onSurfaceVariant)
+                        setPadding(0, px(3f), 0, 0)
+                    })
+                }
+                itemRow.addView(col)
+                itemRow.addView(DotLineIconView(activity, DotLineGlyph.CHEVRON, scheme.onSurfaceVariant).apply {
+                    layoutParams = LinearLayout.LayoutParams(px(16f), px(16f)).apply { marginStart = px(6f) }
+                })
+                root.addView(itemRow)
+            }
+
+            root.addView(TextView(activity).apply {
+                text = "取消"
+                textSize = 13.5f * uiScale
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setTextColor(scheme.onSurface)
+                setPadding(px(14f), px(10f), px(14f), px(10f))
+                background = roundBg(scheme.searchPillSurface, 999f * dp, strokeColor, strokePx)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = px(4f) }
+                setOnClickListener { dialog.dismiss() }
+            })
+
+            DxFontManager.applyToViewTree(root)
+
+            dialog.setContentView(root)
+            dialog.window?.apply {
+                setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                setDimAmount(0.44f)
+                val dm = activity.resources.displayMetrics
+                setLayout(min((dm.widthPixels * 0.90f).toInt(), (410f * dp).toInt()), ViewGroup.LayoutParams.WRAP_CONTENT)
+                setGravity(Gravity.CENTER)
+            }
+            dialog.show()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private class DotLineCheckCapsuleView(
+        context: Context,
+        private val scheme: MaterialMonetScheme
+    ) : View(context) {
+        private val dp = resources.displayMetrics.density
+        private var checked = false
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val checkPath = Path()
+
+        fun setChecked(v: Boolean) {
+            if (checked != v) {
+                checked = v
+                invalidate()
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val s = min(width, height).toFloat()
+            if (s <= 0f) return
+            val cx = width * 0.5f
+            val cy = height * 0.5f
+            val r = s * 0.44f
+            if (checked) {
+                fillPaint.color = scheme.primary
+                canvas.drawCircle(cx, cy, r, fillPaint)
+                strokePaint.color = scheme.onPrimary
+                strokePaint.strokeWidth = 2.0f * dp
+                checkPath.reset()
+                checkPath.moveTo(cx - r * 0.42f, cy + r * 0.02f)
+                checkPath.lineTo(cx - r * 0.10f, cy + r * 0.34f)
+                checkPath.lineTo(cx + r * 0.44f, cy - r * 0.28f)
+                canvas.drawPath(checkPath, strokePaint)
+            } else {
+                strokePaint.color = withAlpha(scheme.outlineVariant, if (scheme.isDark) 0xD8 else 0xF0)
+                strokePaint.strokeWidth = 1.45f * dp
+                canvas.drawCircle(cx, cy, r - strokePaint.strokeWidth * 0.4f, strokePaint)
+                fillPaint.color = withAlpha(scheme.onSurfaceVariant, 0x66)
+                canvas.drawCircle(cx, cy, 1.5f * dp, fillPaint)
+            }
+        }
+    }
 
     fun buildPersonalCardForMinusOne(
         activity: Activity,
@@ -53,14 +688,14 @@ internal object DxUnifiedCardKit {
         val d = dp * uiScale
         fun px(v: Float): Int = (v * d + 0.5f).roundToInt()
 
-        val cardBg = scheme.cardSurface
-        val strokeColor = withAlpha(scheme.outlineVariant, if (scheme.isDark) 0xA8 else 0xC8)
-        val strokePx = max(1, (1.0f * dp).toInt())
+        val cardBg = resolveCardSurfaceColor(scheme, config)
+        val strokeColor = resolveDotLineStrokeColor(scheme, config)
+        val strokePx = resolveDotLineStrokePx(dp, config)
         val softBg = scheme.searchPillSurface
         val inkPrimary = scheme.onSurface
         val inkSecondary = scheme.onSurfaceVariant
         val accent = scheme.primary
-        val radPx = (config?.getGlobalCardRadiusDp() ?: 18) * dp
+        val radPx = resolveCardRadiusDp(config) * dp
         val snap = PersonalDataStore.load(activity)
         val compact = containerWidthPx < (310f * dp).toInt()
 
@@ -408,10 +1043,11 @@ internal object DxUnifiedCardKit {
         val d = dp * uiScale
         fun px(v: Float): Int = (v * d + 0.5f).roundToInt()
 
-        val cardRadPx = config.getMeHubCardRadiusDp() * dp
-        val strokeColor = if (scheme.isDark) 0x33FFFFFF else 0x1F14161A
-        val strokePx = max(1, (1.0f * dp).toInt())
-        val cardFill = scheme.cardSurface
+        val cardRadDp = resolveCardRadiusDp(config)
+        val cardRadPx = cardRadDp * dp
+        val strokeColor = resolveDotLineStrokeColor(scheme, config)
+        val strokePx = resolveDotLineStrokePx(dp, config)
+        val cardFill = resolveCardSurfaceColor(scheme, config)
         val softBg = scheme.searchPillSurface
         val inkPrimary = scheme.onSurface
         val inkSecondary = scheme.onSurfaceVariant
@@ -436,7 +1072,11 @@ internal object DxUnifiedCardKit {
                     },
                     onRequestCashflowRefresh = {
                         WeChatRealDataProvider.refreshCashflowAsync(activity, force = true) { }
-                    }
+                    },
+                    cardRadiusDp = cardRadDp,
+                    cardOpacityPct = config.getMomentsCardOpacityPct(),
+                    strokeLevel = config.getDotLineStrokeLevel(),
+                    uiScale = uiScale
                 )
                 flip.bindWeather(WeChatRealDataProvider.getCachedWeather(activity))
                 flip.bindCashflow(WeChatRealDataProvider.getCachedCashflow(activity))

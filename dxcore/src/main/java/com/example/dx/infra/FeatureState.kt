@@ -189,11 +189,27 @@ class FeatureState(val stateDir: File) {
             props.setProperty("installed", installed.toString())
             props.setProperty("ts", nowMs.toString())
             if (installed) {
+                props.setProperty("enabled", "true")
                 props.remove("failure")
                 props.remove("failure_at")
                 props.remove("pending_strikes")
                 props.remove("pending_strike_at")
             }
+            saveProperties(file, props)
+        }
+    }
+
+    fun markExplicitlyDisabled(
+        featureKey: String,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        synchronized(lock) {
+            val file = stateFile(featureKey)
+            val props = loadProperties(file)
+            props.setProperty("pending", "false")
+            props.setProperty("installed", "false")
+            props.setProperty("enabled", "false")
+            props.setProperty("ts", nowMs.toString())
             saveProperties(file, props)
         }
     }

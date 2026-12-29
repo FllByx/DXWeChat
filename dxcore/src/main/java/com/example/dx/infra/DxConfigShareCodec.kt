@@ -31,6 +31,8 @@ object DxConfigShareCodec {
     private const val TAG_ME_HUB_HIDDEN_MASK = 0x94
     private const val TAG_MINUS_ONE_ORDER = 0x95
     private const val TAG_ME_HUB_ORDER = 0x96
+    private const val TAG_CHAT_TEXT_COLOR_SELF = 0x97
+    private const val TAG_CHAT_TEXT_COLOR_OTHER = 0x98
 
     private const val TAG_STR_ANTI_REVOKE_PREFIX = 0xA0
     private const val TAG_STR_SNS_NO_DELETE_TIP = 0xA1
@@ -91,7 +93,15 @@ object DxConfigShareCodec {
         BoolFieldSpec({ it.isMeHubNotesEnabled() }, { c, v -> c.setMeHubNotesEnabled(v) }),
         BoolFieldSpec({ it.isMeHubAnniversaryEnabled() }, { c, v -> c.setMeHubAnniversaryEnabled(v) }),
         BoolFieldSpec({ it.isMeHubScheduleEnabled() }, { c, v -> c.setMeHubScheduleEnabled(v) }),
-        BoolFieldSpec({ it.isMeHubPickupEnabled() }, { c, v -> c.setMeHubPickupEnabled(v) })
+        BoolFieldSpec({ it.isMeHubPickupEnabled() }, { c, v -> c.setMeHubPickupEnabled(v) }),
+        BoolFieldSpec({ it.isMeAvatarCentered() }, { c, v -> c.setMeAvatarCentered(v) }),
+        BoolFieldSpec({ it.isChatTextColorSelfEnabled() }, { c, v -> c.setChatTextColorSelfEnabled(v) }),
+        BoolFieldSpec({ it.isChatTextColorOtherEnabled() }, { c, v -> c.setChatTextColorOtherEnabled(v) }),
+        BoolFieldSpec({ it.isDockAutoFadeEnabled() }, { c, v -> c.setDockAutoFadeEnabled(v) }),
+        BoolFieldSpec({ it.isHideContactsTabEnabled() }, { c, v -> c.setHideContactsTabEnabled(v) }),
+        BoolFieldSpec({ it.isHideDiscoverTabEnabled() }, { c, v -> c.setHideDiscoverTabEnabled(v) }),
+        BoolFieldSpec({ it.isHideMeTabEnabled() }, { c, v -> c.setHideMeTabEnabled(v) }),
+        BoolFieldSpec({ it.isDiscoverDirectMomentsEnabled() }, { c, v -> c.setDiscoverDirectMomentsEnabled(v) })
     )
 
     private val ENUM_FIELDS: List<EnumFieldSpec> = listOf(
@@ -219,7 +229,9 @@ object DxConfigShareCodec {
         IntFieldSpec({ it.getUiScalePct() }, { c, v -> c.setUiScalePct(v) }),
         IntFieldSpec({ it.getFontScalePct() }, { c, v -> c.setFontScalePct(v) }),
         IntFieldSpec({ it.getBubbleAnimSpeedPct() }, { c, v -> c.setBubbleAnimSpeedPct(v) }),
-        IntFieldSpec({ it.getChatTransitionSpeedPct() }, { c, v -> c.setChatTransitionSpeedPct(v) })
+        IntFieldSpec({ it.getChatTransitionSpeedPct() }, { c, v -> c.setChatTransitionSpeedPct(v) }),
+        IntFieldSpec({ it.getDockAutoFadeDelaySec() }, { c, v -> c.setDockAutoFadeDelaySec(v) }),
+        IntFieldSpec({ it.getDockAutoFadeAlphaPct() }, { c, v -> c.setDockAutoFadeAlphaPct(v) })
     )
 
     fun exportCode(config: DxConfig): String {
@@ -288,6 +300,8 @@ object DxConfigShareCodec {
         val enumOverrides: Map<Int, String> = emptyMap(),
         val intOverrides: Map<Int, Int> = emptyMap(),
         val customRgb: Int? = null,
+        val chatTextColorSelf: Int? = null,
+        val chatTextColorOther: Int? = null,
         val hiddenDiscover: Set<String>? = null,
         val hiddenMe: Set<String>? = null,
         val minusOneHidden: Set<String>? = null,
@@ -369,6 +383,26 @@ object DxConfigShareCodec {
         ) {
             val rgb = c.getDotLineCustomAccentRgb()
             out.write(TAG_CUSTOM_RGB)
+            out.write((rgb ushr 16) and 0xFF)
+            out.write((rgb ushr 8) and 0xFF)
+            out.write(rgb and 0xFF)
+        }
+
+        if (c.isChatTextColorSelfEnabled() ||
+            c.getChatTextColorSelf() != def.getChatTextColorSelf()
+        ) {
+            val rgb = c.getChatTextColorSelf()
+            out.write(TAG_CHAT_TEXT_COLOR_SELF)
+            out.write((rgb ushr 16) and 0xFF)
+            out.write((rgb ushr 8) and 0xFF)
+            out.write(rgb and 0xFF)
+        }
+
+        if (c.isChatTextColorOtherEnabled() ||
+            c.getChatTextColorOther() != def.getChatTextColorOther()
+        ) {
+            val rgb = c.getChatTextColorOther()
+            out.write(TAG_CHAT_TEXT_COLOR_OTHER)
             out.write((rgb ushr 16) and 0xFF)
             out.write((rgb ushr 8) and 0xFF)
             out.write(rgb and 0xFF)
@@ -471,6 +505,8 @@ object DxConfigShareCodec {
         val enumOverrides = LinkedHashMap<Int, String>()
         val intOverrides = LinkedHashMap<Int, Int>()
         var customRgb: Int? = null
+        var chatTextColorSelf: Int? = null
+        var chatTextColorOther: Int? = null
         var hiddenDiscover: Set<String>? = null
         var hiddenMe: Set<String>? = null
         var minusOneHidden: Set<String>? = null
@@ -524,6 +560,18 @@ object DxConfigShareCodec {
                     val b = reader.readUByte()
                     customRgb = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                 }
+                tag == TAG_CHAT_TEXT_COLOR_SELF -> {
+                    val r = reader.readUByte()
+                    val g = reader.readUByte()
+                    val b = reader.readUByte()
+                    chatTextColorSelf = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+                tag == TAG_CHAT_TEXT_COLOR_OTHER -> {
+                    val r = reader.readUByte()
+                    val g = reader.readUByte()
+                    val b = reader.readUByte()
+                    chatTextColorOther = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
                 tag == TAG_HIDDEN_DISCOVER_MASK -> {
                     hiddenDiscover = decodeSetBitmask(reader.readVarULong(), discoverIds)
                 }
@@ -562,6 +610,8 @@ object DxConfigShareCodec {
             enumOverrides.size +
             intOverrides.size
         if (customRgb != null) count++
+        if (chatTextColorSelf != null) count++
+        if (chatTextColorOther != null) count++
         if (hiddenDiscover != null) count++
         if (hiddenMe != null) count++
         if (minusOneHidden != null) count++
@@ -578,6 +628,8 @@ object DxConfigShareCodec {
             enumOverrides = enumOverrides,
             intOverrides = intOverrides,
             customRgb = customRgb,
+            chatTextColorSelf = chatTextColorSelf,
+            chatTextColorOther = chatTextColorOther,
             hiddenDiscover = hiddenDiscover,
             hiddenMe = hiddenMe,
             minusOneHidden = minusOneHidden,
@@ -621,6 +673,8 @@ object DxConfigShareCodec {
         }
 
         c.setDotLineCustomAccentRgb(delta.customRgb ?: def.getDotLineCustomAccentRgb())
+        c.setChatTextColorSelf(delta.chatTextColorSelf ?: def.getChatTextColorSelf())
+        c.setChatTextColorOther(delta.chatTextColorOther ?: def.getChatTextColorOther())
 
         c.setHiddenDiscoverItems(delta.hiddenDiscover ?: emptySet())
         c.setHiddenMeItems(delta.hiddenMe ?: emptySet())

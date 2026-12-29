@@ -29,6 +29,7 @@ import android.view.animation.OvershootInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.dx.feature.globalBg.MaterialMonetScheme
+import com.example.dx.infra.DxHostBaseSdk
 import com.example.dx.ui.DotLineGlyph
 import com.example.dx.ui.DotLineIcons
 
@@ -99,8 +100,12 @@ data class MiuiPalette(
         }
 
         fun of(context: Context): MiuiPalette {
-            val isDark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-                Configuration.UI_MODE_NIGHT_YES
+            val isDark = try {
+                DxHostBaseSdk.isEffectiveDarkMode(context)
+            } catch (_: Throwable) {
+                (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                    Configuration.UI_MODE_NIGHT_YES
+            }
             return if (isDark) dark() else light()
         }
 

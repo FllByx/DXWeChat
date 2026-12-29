@@ -60,34 +60,32 @@ object DxOnboardingDialog {
     private var showingDialogRef: WeakReference<Dialog?> = WeakReference(null)
 
     fun showIfNeeded(activity: Activity, featureManager: FeatureManager) {
-
+        if (!featureManager.config.isDisclaimerAccepted()) return
         if (featureManager.config.isOnboardingCompleted()) return
         show(activity, featureManager, forceShow = false)
     }
 
     fun show(activity: Activity, featureManager: FeatureManager, forceShow: Boolean = false) {
-        if (activity.isFinishing || activity.isDestroyed) return
+        if (!canShowDialogOnActivity(activity)) return
         val existing = showingDialogRef.get()
         if (existing != null && existing.isShowing) return
 
         activity.runOnUiThread {
             if (!forceShow && featureManager.config.isOnboardingCompleted()) return@runOnUiThread
-            if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+            if (!canShowDialogOnActivity(activity)) return@runOnUiThread
             val cur = showingDialogRef.get()
             if (cur != null && cur.isShowing) return@runOnUiThread
             showInternal(activity, featureManager)
         }
     }
 
+    private fun canShowDialogOnActivity(activity: Activity): Boolean =
+        !activity.isFinishing && !activity.isDestroyed && activity.window?.decorView?.windowToken != null
+
     private fun isZygiskStandalone(activity: Activity, featureManager: FeatureManager): Boolean {
         val fw = featureManager.frameworkLabel
         if (fw.contains("Zygisk", ignoreCase = true)) return true
-        val hasApp = try {
-            activity.packageManager.getLaunchIntentForPackage("com.example.dx.opensource") != null
-        } catch (_: Throwable) {
-            false
-        }
-        return !hasApp
+        return PersonalDataStore.resolveCompanionLaunchIntent(activity) == null
     }
 
     private fun showInternal(activity: Activity, featureManager: FeatureManager) {
@@ -102,7 +100,7 @@ object DxOnboardingDialog {
             val actDensity = activity.resources.displayMetrics.density
             val dp = minOf(sysDensity, actDensity).coerceAtLeast(1.5f)
             val dpPx: (Int) -> Int = { v -> (v * dp + 0.5f).toInt() }
-            val dialogW = (safeW * 0.90f).toInt().coerceAtMost((440f * dp).toInt())
+            val dialogW = (minOf(safeW - (dp * 28f).toInt(), (dp * 380f).toInt())).coerceAtLeast((dp * 280f).toInt())
             val bodyMaxH = minOf(dpPx(430), (safeH * 0.58f).toInt().coerceAtLeast(dpPx(270)))
 
             val isZygisk = isZygiskStandalone(activity, featureManager)
@@ -200,7 +198,7 @@ object DxOnboardingDialog {
                     cfg.setOnboardingCompleted(true)
                     DxLog.i(TAG, "User skipped onboarding at step $currentStep")
                     dialog.dismiss()
-                    Toast.makeText(activity, "已跳过新手引导，随时可在「DX设置 → 杂项」重看", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(activity, "已跳过新手引导，随时可在「DX设置 → 系统与关于」重看", Toast.LENGTH_SHORT).show()
                 }
             }
             topBar.addView(skipBtn)
@@ -519,7 +517,7 @@ object DxOnboardingDialog {
                 bodyContainer.addView(presetCard)
 
                 bodyContainer.addView(TextView(activity).apply {
-                    text = "• 本模块为开源学习版本"
+                    text = "• 本模块完全免费开源共享，欢迎在 GitHub 参与交流"
                     textSize = 10.8f
                     setTextColor(palette.textSecondary)
                     setPadding(dpPx(4), 0, dpPx(4), dpPx(2))
@@ -530,18 +528,16 @@ object DxOnboardingDialog {
                 setHeader(
                     DotLineGlyph.FEATURES,
                     "DX 设置与配置码速配",
-                    "六大分类 · 支持 RGB 强调色与 DIY"
+                    "四大分类 · 支持主题包与 DX2/DX1 配置码"
                 )
 
                 val categories = listOf(
-                    "外观 DIY" to "点线壁纸 · Banner/Dock",
-                    "聊天增强" to "气泡飞入 · 防撤回",
-                    "朋友圈" to "卡片重构 · 去广告",
-                    "界面净化" to "发现 / 个人页精简",
-                    "个人空间" to "课表 · 取件 · 随记",
-                    "杂项安全" to "搜索 · 痕迹自动清理"
+                    "视觉外观" to "配色壁纸 · Banner/Dock 渐隐",
+                    "核心增强" to "防撤回 · 朋友圈 · 个人空间",
+                    "主题与配置" to ".dxtheme 主题包 · DX2 配置码",
+                    "系统与关于" to "运行体检 · 日志 · 开屏引导"
                 )
-                for (rowIdx in 0 until 3) {
+                for (rowIdx in 0 until 2) {
                     val gridRow = LinearLayout(activity).apply {
                         orientation = LinearLayout.HORIZONTAL
                         layoutParams = LinearLayout.LayoutParams(
@@ -601,14 +597,14 @@ object DxOnboardingDialog {
                     layoutParams = LinearLayout.LayoutParams(dpPx(15), dpPx(15)).apply { marginEnd = dpPx(6) }
                 })
                 ch.addView(TextView(activity).apply {
-                    text = "有好友分享的 DX1 配置码？"
+                    text = "有好友分享的 DX2 / DX1 配置码？"
                     textSize = 13.2f
                     setTypeface(Typeface.DEFAULT_BOLD)
                     setTextColor(palette.textPrimary)
                 })
                 codeCard.addView(ch)
                 codeCard.addView(TextView(activity).apply {
-                    text = "32 进制加密口令可一键同步全套 Banner/Dock、RGB 强调色与外观参数（自动剔除隐私项）。"
+                    text = "优先支持精简 DX2- 口令并兼容旧版 DX1-，一键同步全套外观、RGB 强调色与 DIY 参数（自动剔除隐私项）。"
                     textSize = 10.8f
                     setTextColor(palette.textSecondary)
                     setPadding(0, 0, 0, dpPx(9))
@@ -619,7 +615,7 @@ object DxOnboardingDialog {
                     gravity = Gravity.CENTER_VERTICAL
                 }
                 val codeInput = EditText(activity).apply {
-                    hint = "粘贴 DX1-... 口令（留空则读剪贴板）"
+                    hint = "粘贴 DX2-... 或 DX1-... 口令（留空读剪贴板）"
                     textSize = 12f
                     setTextColor(palette.textPrimary)
                     setHintTextColor(palette.textSecondary)
@@ -649,19 +645,19 @@ object DxOnboardingDialog {
                             if (raw.isNotBlank()) codeInput.setText(raw)
                         }
                         if (raw.isBlank()) {
-                            Toast.makeText(activity, "请先粘贴 DX1 配置码", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(activity, "请先粘贴 DX2- 或 DX1- 配置码", Toast.LENGTH_SHORT).show()
                             return@setOnClickListener
                         }
                         val res = DxConfigShareCodec.importCode(raw, cfg)
                         if (res.isSuccess) {
-                            val cnt = res.getOrDefault(0)
+                            val info = res.getOrNull()
                             starterPackSelected = false
                             GlobalBgFeature.registerLiveActivity(activity)
                             for (k in DxConfig.ALL_FEATURE_KEYS) {
                                 featureManager.toggleFeature(k, cfg.isFeatureEnabled(k))
                             }
                             GlobalBgFeature.refreshAllLiveActivities(cfg)
-                            Toast.makeText(activity, "已成功导入 $cnt 项配置并实时生效", Toast.LENGTH_LONG).show()
+                            Toast.makeText(activity, info?.summary ?: "已成功导入配置并实时生效", Toast.LENGTH_LONG).show()
                         } else {
                             Toast.makeText(activity, res.exceptionOrNull()?.message ?: "配置码无效", Toast.LENGTH_SHORT).show()
                         }
@@ -873,7 +869,7 @@ object DxOnboardingDialog {
                 } else {
                     ch2.addView(makeActionButton("前往 DX App 开启短信与通知权限", primary = true) {
                         try {
-                            val launch = activity.packageManager.getLaunchIntentForPackage("com.example.dx.opensource")
+                            val launch = PersonalDataStore.resolveCompanionLaunchIntent(activity)
                             if (launch != null) {
                                 activity.startActivity(launch)
                                 return@makeActionButton
@@ -926,7 +922,7 @@ object DxOnboardingDialog {
                 val items = listOf(
                     "关闭后自动清理 Hook 与注入痕迹" to "默认已开启。关闭功能或禁用模块时，自动卸载 Hook 并清除临时缓存与注入释放件，降低检测风险。",
                     "主微信 / 分身独立控制（Zygisk）" to "支持在 WebUI 中分别独立控制主微信与工作分身进程是否注入，互不干扰。",
-                    "随时重新呼出本新手引导" to "后续想再看一遍？进入「DX 设置 → 杂项 → 重新查看新手引导」即可随时重播。"
+                    "随时重新呼出本新手引导" to "后续想再看一遍？进入「DX 设置 → 系统与关于 → 重新查看新手引导」即可随时重播。"
                 )
                 for ((t, d) in items) {
                     val card = makeCard()
@@ -1040,8 +1036,15 @@ object DxOnboardingDialog {
             renderStep(1, 0)
 
             dialog.setContentView(root, ViewGroup.LayoutParams(dialogW, ViewGroup.LayoutParams.WRAP_CONTENT))
+            if (!canShowDialogOnActivity(activity)) return
             showingDialogRef = WeakReference(dialog)
-            dialog.show()
+            try {
+                dialog.show()
+            } catch (e: WindowManager.BadTokenException) {
+                showingDialogRef = WeakReference(null)
+                DxLog.w(TAG, "Skipped onboarding dialog show due to invalid window token: ${e.message}")
+                return
+            }
             dialog.window?.apply {
                 decorView.setPadding(0, 0, 0, 0)
                 setGravity(Gravity.CENTER)

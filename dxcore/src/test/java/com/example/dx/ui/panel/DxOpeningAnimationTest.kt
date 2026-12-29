@@ -63,18 +63,26 @@ class DxOpeningAnimationTest {
         cfg.setOpeningAnimHapticsEnabled(false)
         assertFalse(cfg.isOpeningAnimSoundEnabled())
         assertFalse(cfg.isOpeningAnimHapticsEnabled())
+        assertTrue(DxOpeningAnimationOverlay.shouldPlayAudio(cfg, forcePreview = false))
+        assertTrue(DxOpeningAnimationOverlay.shouldPlayAudio(cfg, forcePreview = true))
+        assertTrue(DxOpeningAnimationOverlay.shouldPlayHaptics(cfg, forcePreview = false))
+        assertTrue(DxOpeningAnimationOverlay.shouldPlayHaptics(cfg, forcePreview = true))
     }
 
     @Test
-    fun antiScamNoticeAnd50PercentVolumeHelperAreExact() {
+    fun antiScamNoticeAnd20PercentVolumeHelperAreExact() {
         assertEquals(
-            "DX 为 GPL-3.0 开源免费模块，付费均属诈骗",
+            "DX 为免费开源模块，付费均属诈骗",
             DxOpeningAnimationOverlay.FREE_ANTI_SCAM_NOTICE
         )
-        assertEquals(8, DxOpeningAnimationOverlay.computeTargetMediaVolume(15))
-        assertEquals(8, DxOpeningAnimationOverlay.computeTargetMediaVolume(16))
-        assertEquals(13, DxOpeningAnimationOverlay.computeTargetMediaVolume(25))
+        assertEquals(0.20f, DxOpeningAnimationOverlay.TARGET_VOLUME_RATIO, 0.0001f)
+        assertEquals(3, DxOpeningAnimationOverlay.computeTargetMediaVolume(15))
+        assertEquals(3, DxOpeningAnimationOverlay.computeTargetMediaVolume(16))
+        assertEquals(5, DxOpeningAnimationOverlay.computeTargetMediaVolume(25))
+        assertEquals(20, DxOpeningAnimationOverlay.computeTargetMediaVolume(100))
+        assertEquals(30, DxOpeningAnimationOverlay.computeTargetMediaVolume(150))
         assertEquals(1, DxOpeningAnimationOverlay.computeTargetMediaVolume(1))
         assertEquals(0, DxOpeningAnimationOverlay.computeTargetMediaVolume(0))
+        assertEquals(0, DxOpeningAnimationOverlay.computeTargetMediaVolume(-5))
     }
 }

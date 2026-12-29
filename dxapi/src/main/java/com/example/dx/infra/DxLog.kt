@@ -75,7 +75,7 @@ object DxLog {
     fun e(category: String, message: String, t: Throwable? = null) = log(Level.ERROR, category, message, t)
 
     fun s(category: String, message: String) {
-        if (!true) return
+        if (!BuildConfig.DX_SENSITIVE_LOG) return
         log(Level.DEBUG, category, message, null)
     }
 

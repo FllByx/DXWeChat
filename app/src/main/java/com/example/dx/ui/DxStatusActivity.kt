@@ -25,6 +25,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.Settings
 import android.text.TextUtils
@@ -117,6 +118,7 @@ class DxStatusActivity : Activity() {
     private val prefsName = "dx_ui_prefs"
     private val appOnboardingVersion = 1
     private val reqSmsPerms = 0x4401
+    private val reqPickV2Pack = 0x4402
     private var darkMode: Boolean = false
     private var railRight: Boolean = false
     private var railCollapsed: Boolean = false
@@ -129,6 +131,8 @@ class DxStatusActivity : Activity() {
     private lateinit var colors: DuoColors
     private var cachedHost: HostInfo = HostInfo(false, null, "未安装", 0L)
     private var cachedSnap: MountSnapshot? = null
+    private var v2ScanPerformed: Boolean = false
+    private var scannedV2Files: List<DxHubBridgeStorage.ScannedV2Candidate> = emptyList()
     private var liveReceiverRegistered: Boolean = false
     private var stageScrollView: ScrollView? = null
     private var renderedTab: Tab? = null
@@ -184,6 +188,413 @@ class DxStatusActivity : Activity() {
         refreshData()
         renderUi()
         requestLiveStatusFromHost()
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == reqPickV2Pack && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            Toast.makeText(this, "正在静态预检并导入 V2 主题包…", Toast.LENGTH_SHORT).show()
+            Thread({
+                val res = DxHubBridgeStorage.importV2PackFromUri(this, uri)
+                runOnUiThread {
+                    handleV2ImportResult(res)
+                }
+            }, "dx-v2-pack-import").start()
+        }
+    }
+
+    private fun handleV2ImportResult(res: DxHubBridgeStorage.V2PackValidationResult) {
+        if (isFinishing || isDestroyed) return
+        renderUi()
+        if (res.valid) {
+            AlertDialog.Builder(this)
+                .setTitle("V2 主题包导入成功")
+                .setMessage(
+                    "${res.summary}\n\n" +
+                        "SHA-256：${res.sha256.take(16)}…\n" +
+                        "请彻底关闭并重启微信，冷启动后即自动接管渲染（若连续两次异常闪退会自动熔断回退默认 DL-UI）。"
+                )
+                .setPositiveButton("打开微信") { _, _ -> openWeChat() }
+                .setNegativeButton("稍后", null)
+                .show()
+        } else {
+            AlertDialog.Builder(this)
+                .setTitle("V2 压缩包静态预检未通过")
+                .setMessage(res.error ?: "未知格式错误")
+                .setPositiveButton("确定", null)
+                .show()
+        }
+    }
+
+    private fun triggerScanV2Directory() {
+        Toast.makeText(this, "正在扫描 ${DxHubBridgeStorage.V2_SCAN_DIR_DISPLAY}/ …", Toast.LENGTH_SHORT).show()
+        Thread({
+            val found = DxHubBridgeStorage.scanV2DirectoryOnly(this)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                v2ScanPerformed = true
+                scannedV2Files = found
+                renderUi()
+                Toast.makeText(
+                    this,
+                    if (found.isNotEmpty()) {
+                        "在 DX_2 目录扫描到 ${found.size} 个候选包"
+                    } else {
+                        "未在 DX_2 目录扫描到可见压缩包，可使用左侧「选择文件导入」"
+                    },
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }, "dx-v2-dir-scan").start()
+    }
+
+    private fun importScannedV2Candidate(item: DxHubBridgeStorage.ScannedV2Candidate) {
+        Toast.makeText(this, "正在静态预检并导入「${item.displayName}」…", Toast.LENGTH_SHORT).show()
+        Thread({
+            val res = when {
+                item.filePath != null && File(item.filePath).let { it.isFile && it.canRead() } ->
+                    DxHubBridgeStorage.importV2PackFromFile(this, File(item.filePath))
+                item.contentUri != null ->
+                    DxHubBridgeStorage.importV2PackFromUri(this, item.contentUri)
+                item.filePath != null ->
+                    DxHubBridgeStorage.importV2PackFromFile(this, File(item.filePath))
+                else ->
+                    DxHubBridgeStorage.V2PackValidationResult(false, "无法访问该候选文件，请使用「选择文件导入」")
+            }
+            runOnUiThread {
+                handleV2ImportResult(res)
+            }
+        }, "dx-v2-scan-import").start()
+    }
+
+    private fun launchV2PackPicker() {
+        runCatching {
+            val scanDir = File(DxHubBridgeStorage.V2_SCAN_DIR_PATH)
+            if (!scanDir.exists()) scanDir.mkdirs()
+        }
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(
+                    Intent.EXTRA_MIME_TYPES,
+                    arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "*/*")
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    runCatching {
+                        putExtra(
+                            DocumentsContract.EXTRA_INITIAL_URI,
+                            Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload%2FDX_2")
+                        )
+                    }
+                }
+            }
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, reqPickV2Pack)
+        } catch (t: Throwable) {
+            Toast.makeText(this, "无法拉起系统文件选择器：${t.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun formatSizeHuman(bytes: Long): String = when {
+        bytes >= 1024L * 1024L -> String.format(Locale.ROOT, "%.2f MB", bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> "${(bytes / 1024L).coerceAtLeast(1L)} KB"
+        else -> "$bytes B"
+    }
+
+    private fun buildV2PackManagerCard(): LinearLayout {
+        val st = DxHubBridgeStorage.readV2PackState(this)
+        val card = makeCard().apply {
+            background = roundedBg(
+                colors.bgCard,
+                14,
+                if (st.isTripped) colors.danger else colors.border,
+                if (st.isTripped) 2 else 1
+            )
+        }
+
+        val headRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(6))
+        }
+        headRow.addView(TextView(this).apply {
+            text = "V2 主题 / 框架包管理"
+            textSize = 14f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(colors.textPrimary)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val (pillLabel, pillBg, pillFg) = when {
+            !st.installed -> Triple("未导入", colors.bgSurface, colors.textSecondary)
+            st.isTripped -> Triple("● 已触发熔断", colors.dangerSoft, colors.danger)
+            st.enabled -> Triple("● 已启用 (${st.takeoverMode})", colors.okSoft, colors.ok)
+            else -> Triple("● 已停用", colors.warnSoft, colors.warn)
+        }
+        headRow.addView(TextView(this).apply {
+            text = pillLabel
+            textSize = 10.5f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(pillFg)
+            background = roundedBg(pillBg, 99)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+        })
+        card.addView(headRow)
+
+        val pathBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(colors.bgSurface, 10, colors.border, 1)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        pathBox.addView(TextView(this).apply {
+            text = "V2 主题 / 框架包存放目录：${DxHubBridgeStorage.V2_SCAN_DIR_DISPLAY}/"
+            textSize = 11.2f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(colors.textPrimary)
+        })
+        pathBox.addView(TextView(this).apply {
+            text = "V1 轻量主题请放 /sdcard/Download/DX_1/ 并在微信内「DX 设置 → 主题类」导入"
+            textSize = 10.3f
+            setTextColor(colors.textSecondary)
+            setPadding(0, dp(2), 0, 0)
+        })
+        card.addView(pathBox)
+
+        if (st.installed && st.isTripped) {
+            val tripBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedBg(colors.dangerSoft, 10, colors.danger, 1)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) }
+            }
+            tripBox.addView(TextView(this).apply {
+                text = "⚠ 崩溃保护已自动熔断并回退默认 DL-UI"
+                textSize = 12f
+                setTypeface(Typeface.DEFAULT_BOLD)
+                setTextColor(colors.danger)
+            })
+            tripBox.addView(TextView(this).apply {
+                text = st.trippedReason
+                textSize = 11f
+                setTextColor(colors.textPrimary)
+                setPadding(0, dp(3), 0, 0)
+            })
+            card.addView(tripBox)
+        }
+
+        if (st.installed) {
+            val infoBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedBg(colors.bgSurface, 10, colors.border, 1)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(9) }
+            }
+            infoBox.addView(TextView(this).apply {
+                text = "${st.packName}  v${st.packVersion}"
+                textSize = 13f
+                setTypeface(Typeface.DEFAULT_BOLD)
+                setTextColor(colors.textPrimary)
+            })
+            val modeDesc = when (st.takeoverMode) {
+                "headless" -> "headless (全无头深度接管)"
+                "slot" -> "slot (槽位接管)"
+                else -> "skin (皮肤视觉接管)"
+            }
+            infoBox.addView(TextView(this).apply {
+                text = "模式：$modeDesc · SHA-256：${st.shortSha} · ${formatSizeHuman(st.sizeBytes)}"
+                textSize = 10.8f
+                setTextColor(colors.textSecondary)
+                setPadding(0, dp(3), 0, 0)
+            })
+            infoBox.addView(TextView(this).apply {
+                text = "静态资产：图标 ${st.iconCount} · 气泡 ${st.bubbleCount} · 字体 ${st.fontCount} · 壁纸 ${if (st.hasWallpaper) "含" else "无"}"
+                textSize = 10.5f
+                setTextColor(colors.textTertiary)
+                setPadding(0, dp(2), 0, 0)
+            })
+            if (st.runtimeDiagSummary.isNotBlank()) {
+                infoBox.addView(TextView(this).apply {
+                    text = "微信实况：${st.runtimeDiagSummary}"
+                    textSize = 10.5f
+                    setTextColor(colors.ok)
+                    setPadding(0, dp(3), 0, 0)
+                })
+            }
+            card.addView(infoBox)
+        } else {
+            card.addView(TextView(this).apply {
+                text = "当前未导入模块级 V2 主题/框架包（默认使用微信内 DL-UI 4.0 与 V1 轻量主题）。"
+                textSize = 11.5f
+                setTextColor(colors.textSecondary)
+                setPadding(0, 0, 0, dp(8))
+            })
+        }
+
+        val row1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        row1.addView(makeActionBtn("选择文件导入 (SAF)", colors.accent, colors.onAccent, weight = 1.08f) {
+            launchV2PackPicker()
+        })
+        row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+        row1.addView(makeActionBtn("扫描 DX_2 目录", colors.accentSoft, colors.accent, weight = 0.92f) {
+            triggerScanV2Directory()
+        })
+        card.addView(row1)
+
+        if (v2ScanPerformed) {
+            val scanBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedBg(colors.bgSurface, 10, colors.border, 1)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            }
+            if (scannedV2Files.isEmpty()) {
+                scanBox.addView(TextView(this).apply {
+                    text = "未在 /sdcard/Download/DX_2/ 扫描到 .zip / .dxtheme（若已放入但受 Android 沙箱限制不可见，请点左侧「选择文件导入」直接定位到 Download/DX_2）"
+                    textSize = 10.6f
+                    setTextColor(colors.textSecondary)
+                    setLineSpacing(dp(2).toFloat(), 1f)
+                })
+            } else {
+                scanBox.addView(TextView(this).apply {
+                    text = "DX_2 目录扫描结果（仅扫描该目录 · ${scannedV2Files.size} 项）"
+                    textSize = 10.5f
+                    setTypeface(Typeface.DEFAULT_BOLD)
+                    setTextColor(colors.textSecondary)
+                    setPadding(0, 0, 0, dp(5))
+                })
+                scannedV2Files.forEachIndexed { idx, candidate ->
+                    if (idx > 0) {
+                        scanBox.addView(View(this).apply {
+                            setBackgroundColor(colors.border)
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                dp(1)
+                            ).apply {
+                                topMargin = dp(6)
+                                bottomMargin = dp(6)
+                            }
+                        })
+                    }
+                    val itemRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    val metaCol = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginEnd = dp(8)
+                        }
+                    }
+                    metaCol.addView(TextView(this).apply {
+                        text = candidate.displayName
+                        textSize = 11.8f
+                        setTypeface(Typeface.DEFAULT_BOLD)
+                        setTextColor(colors.textPrimary)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.MIDDLE
+                    })
+                    metaCol.addView(TextView(this).apply {
+                        text = "${formatSizeHuman(candidate.sizeBytes)} · ${DxHubBridgeStorage.V2_SCAN_DIR_DISPLAY}/"
+                        textSize = 10f
+                        setTextColor(colors.textTertiary)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        setPadding(0, dp(2), 0, 0)
+                    })
+                    itemRow.addView(metaCol)
+                    itemRow.addView(TextView(this).apply {
+                        text = "验证并导入"
+                        textSize = 11f
+                        setTypeface(Typeface.DEFAULT_BOLD)
+                        setTextColor(colors.onAccent)
+                        gravity = Gravity.CENTER
+                        background = roundedBg(colors.accent, 8)
+                        setPadding(dp(10), dp(6), dp(10), dp(6))
+                        maxLines = 1
+                        setOnClickListener { importScannedV2Candidate(candidate) }
+                    }.also { attachBtnPressFeedback(it) })
+                    scanBox.addView(itemRow)
+                }
+            }
+            card.addView(scanBox)
+        }
+
+        if (st.installed) {
+            val row2 = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(7), 0, 0)
+            }
+            row2.addView(
+                makeActionBtn(
+                    if (st.enabled) "停用 V2" else "启用 V2",
+                    if (st.enabled) colors.warnSoft else colors.okSoft,
+                    if (st.enabled) colors.warn else colors.ok,
+                    weight = 0.85f
+                ) {
+                    val next = !st.enabled
+                    DxHubBridgeStorage.setV2PackEnabled(this, next)
+                    Toast.makeText(
+                        this,
+                        if (next) "已启用 V2 主题包，重启微信后冷启动生效" else "已停用 V2 主题包，重启微信后恢复默认 DL-UI",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    renderUi()
+                }
+            )
+            row2.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+            row2.addView(makeActionBtn("一键回滚默认 DL-UI", colors.dangerSoft, colors.danger, weight = 1.15f) {
+                AlertDialog.Builder(this)
+                    .setTitle("确认回滚至默认 DL-UI？")
+                    .setMessage("将卸载当前模块级 V2 主题包「${st.packName}」并清理熔断记录，重启微信后即可恢复默认点线 UI。")
+                    .setPositiveButton("立即回滚") { _, _ ->
+                        DxHubBridgeStorage.removeV2Pack(this)
+                        Toast.makeText(this, "已卸载 V2 主题包并回滚默认 DL-UI，请重启微信", Toast.LENGTH_LONG).show()
+                        renderUi()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            })
+            card.addView(row2)
+
+            if (st.isTripped) {
+                val row3 = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, dp(7), 0, 0)
+                }
+                row3.addView(makeActionBtn("清除熔断标记", colors.accentSoft, colors.accent, weight = 1f) {
+                    DxHubBridgeStorage.clearV2Trip(this)
+                    Toast.makeText(this, "已清除 V2 崩溃熔断标记，重启微信将重新尝试挂载", Toast.LENGTH_LONG).show()
+                    renderUi()
+                })
+                card.addView(row3)
+            }
+        }
+
+        card.addView(TextView(this).apply {
+            text = "说明：V1 轻量主题放 /sdcard/Download/DX_1/ 并在微信内「DX 设置 → 主题类」热导入；V2 深度包放 /sdcard/Download/DX_2/ 在此导入并于重启微信后冷启动接管（优先级 V2 > V1），崩溃可在此一键急救恢复！"
+            textSize = 10.6f
+            setTextColor(colors.textTertiary)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(8), 0, 0)
+        })
+
+        return card
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -782,6 +1193,9 @@ class DxStatusActivity : Activity() {
         })
         hero.addView(shareRow)
         container.addView(hero)
+
+        container.addView(makeSectionHead("V2 主题 / 框架包（模块级接管）", "冷启动生效 · 双轨熔断保护"))
+        container.addView(buildV2PackManagerCard())
 
         container.addView(makeSectionHead("课程表与取件码状态", "完整开关见「功能」菜单"))
         val bridgeSummary = makeCard()
@@ -1788,7 +2202,7 @@ class DxStatusActivity : Activity() {
     }
 
     private fun showSelfCheckDialog() {
-        Toast.makeText(this, "DX ${DxConstants.MODULE_VERSION} 开源版运行正常", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "DX ${DxConstants.MODULE_VERSION} 团队开发版运行正常", Toast.LENGTH_SHORT).show()
     }
 
     private fun saveUiPrefs() {

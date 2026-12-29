@@ -1,8 +1,10 @@
 package com.example.dx.feature.personal
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import com.example.dx.infra.DxConstants
 import com.example.dx.infra.DxLog
 import com.example.dx.infra.FeatureState
 import org.json.JSONArray
@@ -537,8 +539,37 @@ object PersonalDataStore {
             .put("timetableMeta", metaObj)
     }
 
-    fun applyBridgeDeltaJson(context: Context, jsonStr: String): Boolean {
-        if (jsonStr.isBlank()) return false
+    fun candidateCompanionPackages(): List<String> =
+        listOf(DxConstants.MODULE_PACKAGE, "io.github.fllbyx.dxwechat").distinct()
+
+    fun resolveCompanionLaunchIntent(context: Context): Intent? {
+        val pm = context.packageManager
+        for (pkg in candidateCompanionPackages()) {
+            try {
+                pm.getLaunchIntentForPackage(pkg)?.let { return it }
+            } catch (_: Throwable) {
+            }
+        }
+        return null
+    }
+
+    private fun candidateBridgeUris(): List<Pair<String, Uri>> =
+        candidateCompanionPackages().map { pkg -> pkg to Uri.parse("content://$pkg.hub_bridge") }
+
+    internal enum class BridgeApplyOutcome {
+
+        APPLIED,
+
+        DUPLICATE_NOOP,
+
+        FAILED
+    }
+
+    fun applyBridgeDeltaJson(context: Context, jsonStr: String): Boolean =
+        applyBridgeDeltaJsonDetailed(context, jsonStr) == BridgeApplyOutcome.APPLIED
+
+    internal fun applyBridgeDeltaJsonDetailed(context: Context, jsonStr: String): BridgeApplyOutcome {
+        if (jsonStr.isBlank()) return BridgeApplyOutcome.FAILED
         return try {
             val root = JSONObject(jsonStr)
             val events = root.optJSONArray("events")
@@ -550,14 +581,16 @@ object PersonalDataStore {
             } else {
                 list.add(root)
             }
-            if (list.isEmpty()) return false
+            if (list.isEmpty()) return BridgeApplyOutcome.FAILED
             var cur = load(context, forceDiskCheck = true)
             var changed = false
+            var recognizedEvents = 0
             for (ev in list) {
                 when (ev.optString("type", "")) {
                     "schedule" -> {
                         val parsed = fromJson(ev)
                         if (parsed.courses.isNotEmpty()) {
+                            recognizedEvents++
                             cur = cur.copy(
                                 courses = parsed.courses,
                                 timetableMeta = if (ev.has("timetableMeta")) parsed.timetableMeta else cur.timetableMeta
@@ -569,6 +602,7 @@ object PersonalDataStore {
                         val itemObj = ev.optJSONObject("item") ?: continue
                         val code = itemObj.optString("code", "").trim()
                         if (code.isEmpty()) continue
+                        recognizedEvents++
                         val station = itemObj.optString("station", "快递驿站")
                         val carrier = itemObj.optString("carrier", "快递")
                         val dup = cur.pickups.any {
@@ -591,13 +625,23 @@ object PersonalDataStore {
                     }
                 }
             }
-            if (changed) {
-                save(context, cur)
+            if (recognizedEvents == 0) {
+                DxLog.w(TAG, "applyBridgeDeltaJsonDetailed: payload contained 0 recognized events; preserving queue")
+                return BridgeApplyOutcome.FAILED
             }
-            changed
+            if (changed) {
+                val persisted = save(context, cur)
+                if (!persisted) {
+                    DxLog.w(TAG, "applyBridgeDeltaJsonDetailed: local save() failed; preserving queue for retry")
+                    return BridgeApplyOutcome.FAILED
+                }
+                BridgeApplyOutcome.APPLIED
+            } else {
+                BridgeApplyOutcome.DUPLICATE_NOOP
+            }
         } catch (t: Throwable) {
-            DxLog.w(TAG, "applyBridgeDeltaJson failed: ${t.message}")
-            false
+            DxLog.w(TAG, "applyBridgeDeltaJsonDetailed failed: ${t.message}")
+            BridgeApplyOutcome.FAILED
         }
     }
 
@@ -613,43 +657,51 @@ object PersonalDataStore {
     )
 
     fun queryLsposedPickupStatus(context: Context): LsposedBridgeStatus {
-        return try {
-            val uri = Uri.parse("content://com.example.dx.opensource.hub_bridge")
-            val res = context.contentResolver.call(uri, "status", null, null) ?: return LsposedBridgeStatus()
-            LsposedBridgeStatus(
-                available = true,
-                smsGranted = res.getBoolean("smsGranted", false),
-                smsEnabled = res.getBoolean("smsEnabled", true),
-                notifGranted = res.getBoolean("notifGranted", false),
-                notifConnected = res.getBoolean("notifConnected", false),
-                notifEnabled = res.getBoolean("notifEnabled", true),
-                sensitiveBlocked = res.getBoolean("sensitiveBlocked", false),
-                pendingCount = res.getInt("pendingCount", 0)
-            )
-        } catch (_: Throwable) {
-            LsposedBridgeStatus(available = false)
+        for ((_, uri) in candidateBridgeUris()) {
+            try {
+                val res = context.contentResolver.call(uri, "status", null, null) ?: continue
+                return LsposedBridgeStatus(
+                    available = true,
+                    smsGranted = res.getBoolean("smsGranted", false),
+                    smsEnabled = res.getBoolean("smsEnabled", true),
+                    notifGranted = res.getBoolean("notifGranted", false),
+                    notifConnected = res.getBoolean("notifConnected", false),
+                    notifEnabled = res.getBoolean("notifEnabled", true),
+                    sensitiveBlocked = res.getBoolean("sensitiveBlocked", false),
+                    pendingCount = res.getInt("pendingCount", 0)
+                )
+            } catch (_: Throwable) {
+            }
         }
+        return LsposedBridgeStatus(available = false)
     }
 
     fun triggerLsposedSmsScan(context: Context): Pair<Boolean, Int> {
-        return try {
-            val uri = Uri.parse("content://com.example.dx.opensource.hub_bridge")
-            val res = context.contentResolver.call(uri, "scan_sms", null, null) ?: return false to 0
-            val added = res.getInt("added", 0)
-            val seq = res.getLong("seq", 0L)
-            val json = res.getString("json").orEmpty()
-            var applied = false
-            if (seq > 0L && json.isNotBlank()) {
-                applied = applyBridgeDeltaJson(context, json)
-                try {
-                    context.contentResolver.call(uri, "ack", seq.toString(), Bundle().apply { putLong("seq", seq) })
-                } catch (_: Throwable) {
+        for ((pkg, uri) in candidateBridgeUris()) {
+            try {
+                val res = context.contentResolver.call(uri, "scan_sms", null, null) ?: continue
+                val added = res.getInt("added", 0)
+                val seq = res.getLong("seq", 0L)
+                val json = res.getString("json").orEmpty()
+                var applied = false
+                if (seq > 0L && json.isNotBlank()) {
+                    val outcome = applyBridgeDeltaJsonDetailed(context, json)
+                    if (outcome == BridgeApplyOutcome.APPLIED || outcome == BridgeApplyOutcome.DUPLICATE_NOOP) {
+                        applied = outcome == BridgeApplyOutcome.APPLIED
+                        try {
+                            context.contentResolver.call(uri, "ack", seq.toString(), Bundle().apply { putLong("seq", seq) })
+                        } catch (ackErr: Throwable) {
+                            DxLog.w(TAG, "Bridge ACK after scan_sms failed for $pkg (seq=$seq): ${ackErr.message}")
+                        }
+                    } else {
+                        DxLog.w(TAG, "Skipping bridge ACK after scan_sms for $pkg (seq=$seq): local parse/persist failed")
+                    }
                 }
+                return true to if (added > 0) added else if (applied) 1 else 0
+            } catch (_: Throwable) {
             }
-            true to if (added > 0) added else if (applied) 1 else 0
-        } catch (_: Throwable) {
-            false to 0
         }
+        return false to 0
     }
 
     fun pullPendingFromDxAppProvider(context: Context): Boolean {
@@ -690,14 +742,23 @@ object PersonalDataStore {
                 val curMeta = load(context, forceDiskCheck = true).timetableMeta
                 val parsedRes = ScheduleImportParser.parseAuto(raw, curMeta)
                 if (parsedRes.courses.isNotEmpty()) {
-                    replaceSchedule(context, parsedRes.courses, parsedRes.meta)
-                    val cfg = com.example.dx.infra.DxConfig.fromContext(context)
-                    cfg.setMeHubEnabled(true)
-                    cfg.setMeHubScheduleEnabled(true)
-                    DxLog.i(TAG, "Ingested ${parsedRes.courses.size} courses from Zygisk WebUI schedule inbox")
-                    anyApplied = true
+                    val nextSnap = load(context, forceDiskCheck = true).copy(
+                        courses = parsedRes.courses,
+                        timetableMeta = parsedRes.meta ?: curMeta
+                    )
+                    if (save(context, nextSnap)) {
+                        val cfg = com.example.dx.infra.DxConfig.fromContext(context)
+                        cfg.setMeHubEnabled(true)
+                        cfg.setMeHubScheduleEnabled(true)
+                        DxLog.i(TAG, "Ingested ${parsedRes.courses.size} courses from Zygisk WebUI schedule inbox")
+                        schedFile.delete()
+                        anyApplied = true
+                    } else {
+                        DxLog.w(TAG, "Preserving zygisk_schedule_inbox.json because local save() failed")
+                    }
+                } else {
+                    DxLog.w(TAG, "Skipping delete of zygisk_schedule_inbox.json: 0 courses parsed")
                 }
-                schedFile.delete()
             }
         } catch (t: Throwable) {
             DxLog.w(TAG, "Failed ingesting zygisk_schedule_inbox.json: ${t.message}")
@@ -727,25 +788,30 @@ object PersonalDataStore {
         } catch (_: Throwable) {
         }
 
-        try {
-            val uri = Uri.parse("content://com.example.dx.opensource.hub_bridge")
-            val res = context.contentResolver.call(uri, "read_pending", null, null)
-            if (res != null) {
+        for ((pkg, uri) in candidateBridgeUris()) {
+            try {
+                val res = context.contentResolver.call(uri, "read_pending", null, null) ?: continue
                 val seq = res.getLong("seq", 0L)
                 val json = res.getString("json").orEmpty()
                 if (seq > 0L && json.isNotBlank()) {
-                    val applied = applyBridgeDeltaJson(context, json)
-                    try {
-                        context.contentResolver.call(uri, "ack", seq.toString(), Bundle().apply { putLong("seq", seq) })
-                    } catch (_: Throwable) {
-                    }
-                    if (applied) {
-                        DxLog.i(TAG, "Pulled pending hub sync from com.example.dx.opensource provider (seq=$seq)")
-                        anyApplied = true
+                    val outcome = applyBridgeDeltaJsonDetailed(context, json)
+                    if (outcome == BridgeApplyOutcome.APPLIED || outcome == BridgeApplyOutcome.DUPLICATE_NOOP) {
+                        try {
+                            context.contentResolver.call(uri, "ack", seq.toString(), Bundle().apply { putLong("seq", seq) })
+                        } catch (ackErr: Throwable) {
+                            DxLog.w(TAG, "Bridge ACK failed for $pkg (seq=$seq): ${ackErr.message}")
+                        }
+                        if (outcome == BridgeApplyOutcome.APPLIED) {
+                            DxLog.i(TAG, "Pulled pending hub sync from $pkg provider (seq=$seq)")
+                            anyApplied = true
+                        }
+                    } else {
+                        DxLog.w(TAG, "Skipping bridge ACK for $pkg (seq=$seq): parse or local persist failed; keeping queue item for retry")
                     }
                 }
+                break
+            } catch (_: Throwable) {
             }
-        } catch (_: Throwable) {
         }
         return anyApplied
     }

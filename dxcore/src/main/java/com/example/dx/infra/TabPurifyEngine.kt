@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
@@ -11,9 +12,11 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.RelativeLayout
 import android.widget.TextView
+import com.example.dx.feature.globalBg.WeChatRealDataProvider
 import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
+import kotlin.math.hypot
 
 object TabPurifyEngine {
     private const val TAG = "DxTabPurify"
@@ -26,11 +29,17 @@ object TabPurifyEngine {
     private const val TAG_KEY_HEADER_SAVED = 0x5A585447
     private const val TAG_KEY_HEADER_STATE = 0x5A585446
     private const val TAG_KEY_LIST_SIG = 0x5A58544C
+    private const val TAG_KEY_BOTTOM_TAB_ORIG = 0x5A585442
+    private const val TAG_KEY_DISCOVER_LABEL_ORIG = 0x5A585444
+    private const val TAG_KEY_DISCOVER_TOUCH_HOOK = 0x5A585445
+    private const val TAG_ME_CENTERED_HEADER = "dx_me_centered_header"
     private const val MAX_WALK_DEPTH = 28
 
     @Volatile private var configRef: DxConfig? = null
     @Volatile private var hooksInstalled: Boolean = false
     @Volatile private var hadAnyCollapsed: Boolean = false
+    @Volatile private var hadAnyBottomTabMutation: Boolean = false
+    @Volatile private var lastNativeMomentsLaunchMs: Long = 0L
     @Volatile private var lastSweepLogMs: Long = 0L
     @Volatile private var purifyEpoch: Int = 1
 
@@ -337,7 +346,14 @@ object TabPurifyEngine {
 
     private fun shouldSweep(): Boolean {
         val cfg = configRef ?: return false
-        return cfg.hasAnyTabPurifyHidden() || cfg.isMeHubEnabled() || hadAnyCollapsed
+        return cfg.hasAnyTabPurifyHidden() ||
+            cfg.isMeHubEnabled() ||
+            cfg.isHideContactsTabEnabled() ||
+            cfg.isHideDiscoverTabEnabled() ||
+            cfg.isHideMeTabEnabled() ||
+            cfg.isDiscoverDirectMomentsEnabled() ||
+            hadAnyCollapsed ||
+            hadAnyBottomTabMutation
     }
 
     private fun isLauncherActivity(act: Activity): Boolean =
@@ -372,14 +388,180 @@ object TabPurifyEngine {
     private fun applyToActivity(act: Activity) {
         val decor = act.window?.decorView ?: return
         val dp = decor.resources.displayMetrics.density
-        val anyStillHidden = configRef?.hasAnyTabPurifyHidden() == true
+        val cfg = configRef
+        val anyStillHidden = cfg?.hasAnyTabPurifyHidden() == true
         var foundCollapsed = 0
         walkForTabLists(decor, dp, depth = 0) { listVg, isMe ->
-            foundCollapsed += applyToTabList(listVg, isMe, configRef, dp)
+            foundCollapsed += applyToTabList(listVg, isMe, cfg, dp)
+        }
+
+        if (cfg != null && !cfg.isFeatureEnabled("global_bg")) {
+            syncNativeBottomTabBar(act, decor, cfg, dp)
         }
         if (!anyStillHidden && foundCollapsed == 0) {
             hadAnyCollapsed = false
         }
+    }
+
+    private data class SavedBottomTabSlotState(
+        val visibility: Int,
+        val weight: Float,
+        val hasWeight: Boolean
+    )
+
+    private fun syncNativeBottomTabBar(act: Activity, decor: View, cfg: DxConfig, dp: Float) {
+        val hideContacts = cfg.isHideContactsTabEnabled()
+        val hideDiscover = cfg.isHideDiscoverTabEnabled()
+        val hideMe = cfg.isHideMeTabEnabled()
+        val directMoments = cfg.isDiscoverDirectMomentsEnabled() && !hideDiscover
+        val needAny = hideContacts || hideDiscover || hideMe || directMoments
+        if (!needAny && !hadAnyBottomTabMutation) return
+
+        val nativeTab = findNativeBottomTabView(decor, 0) ?: return
+        val row = nativeTab.getChildAt(0) as? ViewGroup ?: return
+        if (row.childCount < 4) return
+
+        val hideFlags = booleanArrayOf(false, hideContacts, hideDiscover, hideMe)
+        for (idx in 1..3) {
+            val slot = row.getChildAt(idx) ?: continue
+            val hide = hideFlags[idx]
+            val saved = slot.getTag(TAG_KEY_BOTTOM_TAB_ORIG) as? SavedBottomTabSlotState
+            if (hide) {
+                if (saved == null) {
+                    val lp = slot.layoutParams as? LinearLayout.LayoutParams
+                    slot.setTag(
+                        TAG_KEY_BOTTOM_TAB_ORIG,
+                        SavedBottomTabSlotState(slot.visibility, lp?.weight ?: 1f, lp != null)
+                    )
+                }
+                if (slot.visibility != View.GONE) {
+                    slot.visibility = View.GONE
+                }
+                val lp = slot.layoutParams as? LinearLayout.LayoutParams
+                if (lp != null && lp.weight != 0f) {
+                    lp.weight = 0f
+                    slot.layoutParams = lp
+                }
+                hadAnyBottomTabMutation = true
+            } else if (saved != null) {
+                if (slot.visibility != saved.visibility) {
+                    slot.visibility = saved.visibility
+                }
+                val lp = slot.layoutParams as? LinearLayout.LayoutParams
+                if (lp != null && saved.hasWeight && lp.weight != saved.weight) {
+                    lp.weight = saved.weight
+                    slot.layoutParams = lp
+                }
+                slot.setTag(TAG_KEY_BOTTOM_TAB_ORIG, null)
+            }
+        }
+
+        val curIdx = try {
+            val m = nativeTab.javaClass.getMethod("getCurIdx")
+            (m.invoke(nativeTab) as? Number)?.toInt() ?: -1
+        } catch (_: Throwable) {
+            -1
+        }
+        if (curIdx in 1..3 && hideFlags[curIdx]) {
+            row.getChildAt(0)?.performClick()
+        }
+
+        val discoverSlot = row.getChildAt(2)
+        if (discoverSlot != null) {
+            syncNativeDiscoverLabel(discoverSlot, directMoments)
+            if (directMoments) {
+                hadAnyBottomTabMutation = true
+                if (discoverSlot.getTag(TAG_KEY_DISCOVER_TOUCH_HOOK) != true) {
+                    discoverSlot.setTag(TAG_KEY_DISCOVER_TOUCH_HOOK, true)
+                    val actRef = WeakReference(act)
+                    val slotDown = FloatArray(2)
+                    discoverSlot.setOnTouchListener { v, ev ->
+                        val c = configRef
+                        if (c == null || c.isFeatureEnabled("global_bg") ||
+                            !c.isDiscoverDirectMomentsEnabled() || c.isHideDiscoverTabEnabled()
+                        ) {
+                            return@setOnTouchListener false
+                        }
+                        when (ev.actionMasked) {
+                            MotionEvent.ACTION_DOWN -> {
+                                slotDown[0] = ev.x
+                                slotDown[1] = ev.y
+                                true
+                            }
+                            MotionEvent.ACTION_UP -> {
+                                val dist = hypot((ev.x - slotDown[0]).toDouble(), (ev.y - slotDown[1]).toDouble())
+                                if (dist <= 20f * dp && ev.x >= 0f && ev.y >= 0f && ev.x <= v.width && ev.y <= v.height) {
+                                    val now = SystemClock.uptimeMillis()
+                                    if (now - lastNativeMomentsLaunchMs >= 900L) {
+                                        lastNativeMomentsLaunchMs = now
+                                        actRef.get()?.let { a ->
+                                            if (!a.isFinishing && !a.isDestroyed) {
+                                                val ok = WeChatRealDataProvider.startWeChatActivity(
+                                                    a,
+                                                    "com.tencent.mm.plugin.sns.ui.improve.ImproveSnsTimelineUI",
+                                                    "com.tencent.mm.plugin.sns.ui.SnsTimeLineUI"
+                                                )
+                                                if (ok) {
+                                                    @Suppress("DEPRECATION")
+                                                    try { a.overridePendingTransition(0, 0) } catch (_: Throwable) {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                true
+                            }
+                            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_CANCEL -> true
+                            else -> false
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!needAny) {
+            hadAnyBottomTabMutation = false
+        }
+    }
+
+    private fun findNativeBottomTabView(v: View, depth: Int): ViewGroup? {
+        if (depth > 14) return null
+        if (v is ViewGroup && v.javaClass.name.endsWith("LauncherUIBottomTabView")) return v
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) {
+                val c = v.getChildAt(i) ?: continue
+                findNativeBottomTabView(c, depth + 1)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun syncNativeDiscoverLabel(slot: View, directMoments: Boolean) {
+        fun walk(v: View, depth: Int) {
+            if (depth > 5) return
+            if (v is TextView) {
+                val txt = v.text?.toString()?.trim().orEmpty()
+                if (directMoments) {
+                    if (txt == "发现" || txt.equals("Discover", ignoreCase = true)) {
+                        if (v.getTag(TAG_KEY_DISCOVER_LABEL_ORIG) == null) {
+                            v.setTag(TAG_KEY_DISCOVER_LABEL_ORIG, txt)
+                        }
+                        v.text = "朋友圈"
+                    }
+                } else {
+                    val orig = v.getTag(TAG_KEY_DISCOVER_LABEL_ORIG) as? String
+                    if (orig != null) {
+                        if (v.text?.toString() != orig) v.text = orig
+                        v.setTag(TAG_KEY_DISCOVER_LABEL_ORIG, null)
+                    }
+                }
+            } else if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    walk(v.getChildAt(i) ?: continue, depth + 1)
+                }
+            }
+        }
+        walk(slot, 0)
     }
 
     private fun walkForTabLists(
@@ -593,7 +775,7 @@ object TabPurifyEngine {
 
     private fun applyMeStatusVisibility(headerRoot: ViewGroup, hide: Boolean) {
         fun walk(v: View, depth: Int) {
-            if (depth > 9) return
+            if (depth > 9 || v.tag == TAG_ME_CENTERED_HEADER) return
             if (v is TextView) {
                 val t = v.text?.toString()
                 if (isMeStatusPillText(t)) {
@@ -721,6 +903,7 @@ object TabPurifyEngine {
             if (depth > 7) return
             for (i in 0 until vg.childCount) {
                 val c = vg.getChildAt(i) ?: continue
+                if (c.tag == TAG_ME_CENTERED_HEADER) continue
                 if (c.getTag(TAG_KEY_STATUS_HIDDEN) == true) continue
                 val lp = c.layoutParams
                 val mlp = lp as? ViewGroup.MarginLayoutParams
@@ -838,7 +1021,9 @@ object TabPurifyEngine {
             )
         }
 
-        if (headerRoot.paddingTop != wantTopPad || headerRoot.paddingBottom != wantBotPad) {
+        val hasCenteredOverlay = headerRoot.findViewWithTag<View>(TAG_ME_CENTERED_HEADER) != null ||
+            (configRef?.isMeAvatarCentered() == true && configRef?.isFeatureEnabled("global_bg") == true)
+        if (!hasCenteredOverlay && (headerRoot.paddingTop != wantTopPad || headerRoot.paddingBottom != wantBotPad)) {
             headerRoot.setPadding(headerRoot.paddingLeft, wantTopPad, headerRoot.paddingRight, wantBotPad)
         }
         if (headerRoot.minimumHeight != 0) {

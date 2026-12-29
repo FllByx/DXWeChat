@@ -13,7 +13,7 @@
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
       </button>
       <span class="brand-name">DX</span>
-      <span id="verPill" class="ver-pill">v1.0.3</span>
+      <span id="verPill" class="ver-pill">v1.0.5</span>
       <span id="statusBadge" class="status-badge">读取中</span>
     </div>
     <div class="topbar-actions">
@@ -40,7 +40,7 @@
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 10v6M12 7h.01"/></svg>
         <span>关于</span>
       </button>
-      <div id="railFooter" class="rail-footer">DX 1.0.3<br/>阿詀</div>
+      <div id="railFooter" class="rail-footer">DX 1.0.5<br/>阿詀</div>
     </nav>
 
     <main class="duo-stage">
@@ -133,6 +133,53 @@
             <div class="stat-label">支持版本</div>
             <div class="stat-value">8.0.79–81+</div>
             <div class="stat-sub">跨版本自适应</div>
+          </div>
+        </div>
+
+        <div class="miuix-card" id="v2PackCard">
+          <div class="card-title-row">
+            <div class="card-title" style="margin:0;">V2 主题 / 框架包（模块级接管）</div>
+            <span id="v2StatusPill" class="mini-pill">读取中</span>
+          </div>
+          <div class="card-desc">V2 主题 / 框架包存放目录：/sdcard/Download/DX_2/（仅扫描该目录）；V1 轻量主题请放 /sdcard/Download/DX_1/ 并在微信内热导入。V2 通过 Root 原子同步至主微信与分身，重启微信冷启动接管（优先级 V2 &gt; V1，2 次闪退自动熔断）。</div>
+
+          <div id="v2TripBanner" class="diag-banner is-danger hidden" style="margin-bottom:8px;">
+            <div class="diag-head">
+              <span class="diag-pill"><span class="diag-dot"></span>崩溃熔断已触发</span>
+              <span class="diag-code">BOOT_GUARD</span>
+            </div>
+            <div id="v2TripReason" class="diag-body">连续两次启动未稳定，已自动熔断并回退默认 DL-UI</div>
+          </div>
+
+          <div id="v2InfoBox" class="v2-info-box hidden">
+            <div id="v2PackTitle" class="v2-pack-title">--</div>
+            <div id="v2PackMeta" class="v2-pack-meta">--</div>
+            <div id="v2RuntimeDiag" class="v2-runtime-diag hidden">--</div>
+          </div>
+
+          <div id="v2ToggleRow" class="setting-row hidden">
+            <div class="row-text">
+              <div class="row-title">启用 V2 冷启动接管</div>
+              <div class="row-sub">关闭后重启微信即恢复默认 DL-UI（保留已导入包体）</div>
+            </div>
+            <input id="swV2Enabled" type="checkbox" class="miuix-switch" />
+          </div>
+
+          <div class="btn-bar" style="margin-top:8px;">
+            <button id="btnV2Scan" class="miuix-btn btn-primary" type="button">扫描 /sdcard/Download/DX_2</button>
+            <button id="btnV2RestartWc" class="miuix-btn btn-primary-soft" type="button">一键重启微信生效</button>
+          </div>
+
+          <div id="v2ScanList" class="v2-scan-list hidden"></div>
+
+          <div class="v2-path-row">
+            <input id="v2PathInput" type="text" class="v2-path-input" placeholder="/sdcard/Download/DX_2/pack.dxtheme" />
+            <button id="btnV2InstallPath" class="miuix-btn btn-primary-soft v2-path-btn" type="button">路径导入</button>
+          </div>
+
+          <div id="v2DangerBar" class="btn-bar hidden" style="margin-top:8px;">
+            <button id="btnV2ClearTrip" class="miuix-btn btn-primary-soft hidden" type="button">清除熔断标记</button>
+            <button id="btnV2Remove" class="miuix-btn btn-danger-soft" type="button">一键回滚默认 DL-UI</button>
           </div>
         </div>
 
@@ -314,7 +361,7 @@
               <div class="about-sub">通过简单的卡片，线条布局框架，来实现界面的美化与提高可读性</div>
             </div>
           </div>
-          <div class="kv-row"><span class="kv-k">版本</span><span id="aboutVer" class="kv-v">1.0.3</span></div>
+          <div class="kv-row"><span class="kv-k">版本</span><span id="aboutVer" class="kv-v">1.0.5</span></div>
           <div class="kv-row"><span class="kv-k">作者</span><span class="kv-v">阿詀</span></div>
           <div class="kv-row"><span class="kv-k">Zygisk 引擎</span><span id="aboutZygisk" class="kv-v">--</span></div>
           <div class="kv-row"><span class="kv-k">兼容微信</span><span class="kv-v">8.0.79 / 8.0.80 / 8.0.81+</span></div>

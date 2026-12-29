@@ -10,8 +10,8 @@ android {
         applicationId = "com.example.dx.opensource"
         minSdk = 26
         targetSdk = 35
-        versionCode = 103
-        versionName = "1.0.3-opensource"
+        versionCode = 105
+        versionName = "1.0.5-opensource"
     }
     androidResources {
         noCompress += listOf("lzma", "m4a")

@@ -1,7 +1,6 @@
 package com.example.dx.feature.antiRevoke
 
 import android.content.Context
-import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -21,6 +20,8 @@ import android.widget.CompoundButton
 import android.widget.ImageView
 import android.widget.ProgressBar
 import android.widget.TextView
+import com.example.dx.feature.globalBg.GlobalBgFeature
+import com.example.dx.infra.DxHostBaseSdk
 import com.example.dx.infra.DxLog
 import org.json.JSONArray
 import org.json.JSONObject
@@ -254,7 +255,11 @@ object AntiRevokeBadgeEngine {
             root.setPadding(root.paddingLeft, root.paddingTop, root.paddingRight, wantBot)
         }
 
-        val isDark = (root.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val isDark = try {
+            GlobalBgFeature.isEffectiveDarkMode(root.context)
+        } catch (_: Throwable) {
+            DxHostBaseSdk.isEffectiveDarkMode(root.context)
+        }
         val existing = root.getTag(TAG_KEY_OVERLAY) as? DotLineRecallOverlayDrawable
         if (existing != null) {
             existing.update(bubbleView, isDark, isSelf)

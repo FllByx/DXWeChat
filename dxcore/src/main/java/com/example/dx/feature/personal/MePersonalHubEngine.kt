@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
-import android.content.res.Configuration
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -16,9 +15,11 @@ import android.view.ViewGroup
 import android.widget.ListView
 import android.widget.RelativeLayout
 import android.widget.Toast
+import com.example.dx.feature.globalBg.GlobalBgFeature
 import com.example.dx.feature.globalBg.MaterialMonetPalette
 import com.example.dx.feature.globalBg.MaterialMonetScheme
 import com.example.dx.infra.DxConfig
+import com.example.dx.infra.DxHostBaseSdk
 import com.example.dx.infra.DxHooker
 import com.example.dx.infra.DxLog
 import java.lang.ref.WeakReference
@@ -35,7 +36,7 @@ object MePersonalHubEngine {
 
     internal const val REQ_PICK_SCHEDULE_FILE = 0x445C
 
-    private const val ACTION_HUB_SYNC = "com.example.dx.opensource.ACTION_HUB_SYNC"
+    private const val ACTION_HUB_SYNC = "io.github.fllbyx.dxwechat.ACTION_HUB_SYNC"
     private const val EXTRA_HUB_SYNC_JSON = "dx_hub_sync_json"
 
     @Volatile private var configRef: DxConfig? = null
@@ -248,12 +249,18 @@ object MePersonalHubEngine {
         }
 
         val minuteBucket = (System.currentTimeMillis() / 60000L).toInt()
+        val centeredMe = cfg.isMeAvatarCentered()
+        val uiScalePct = cfg.getUiScalePct()
+        val marginXPct = cfg.getChatCardMarginXPct()
         val fastSig = (syncEpoch shl 20) xor
             (PersonalDataStore.dataVersion.toInt() shl 10) xor
             (if (cfg.isMeHubScheduleEnabled()) 1 else 0) xor
             (if (cfg.isMeHubPickupEnabled()) 8 else 0) xor
             (if (cfg.isMeHubAnniversaryEnabled()) 2 else 0) xor
             (if (cfg.isMeHubNotesEnabled()) 4 else 0) xor
+            (if (centeredMe) 0x40000 else 0) xor
+            (uiScalePct shl 11) xor
+            (marginXPct shl 15) xor
             (cfg.getMeHubCardRadiusDp() shl 4) xor
             ((scheme?.cardSurface ?: 0) and 0xFFFFFF) xor
             ((scheme?.primary ?: 0) shl 3) xor
@@ -273,12 +280,13 @@ object MePersonalHubEngine {
             }
         }
 
+        applyHubContainerSpacing(hub, cfg)
+
         val resolvedScheme = scheme ?: run {
-            val sysNight = (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-            val isDark = when (cfg.getGlobalBgMonetMode()) {
-                DxConfig.MONET_MODE_DARK -> true
-                DxConfig.MONET_MODE_LIGHT -> false
-                else -> sysNight
+            val isDark = try {
+                GlobalBgFeature.isEffectiveDarkMode(activity, cfg)
+            } catch (_: Throwable) {
+                DxHostBaseSdk.isEffectiveDarkMode(activity)
             }
             MaterialMonetPalette.resolve(
                 ctx = activity,
@@ -289,6 +297,26 @@ object MePersonalHubEngine {
         }
         hub.refresh(activity, cfg, resolvedScheme, force = force)
         lv.setTag(TAG_KEY_SYNC_SIG, fastSig)
+    }
+
+    private fun applyHubContainerSpacing(hub: MePersonalHubView, cfg: DxConfig) {
+        val dm = hub.resources.displayMetrics
+        val dp = dm.density
+        val uiScale = cfg.uiScaleFactor().coerceIn(0.80f, 1.25f)
+        val centered = cfg.isMeAvatarCentered()
+        val sideRatio = if (centered) {
+            (cfg.getChatCardMarginXPct().coerceIn(0, 18) / 100f).coerceIn(0.036f, 0.14f)
+        } else {
+            0.041f
+        }
+        val sidePad = (dm.widthPixels * sideRatio).toInt().coerceAtLeast((14f * dp * uiScale).toInt())
+        val topPad = if (centered) (12f * dp * uiScale).toInt() else (2f * dp * uiScale).toInt()
+        val bottomPad = ((if (centered) 124f else 112f) * dp * uiScale).toInt()
+        if (hub.paddingLeft != sidePad || hub.paddingTop != topPad ||
+            hub.paddingRight != sidePad || hub.paddingBottom != bottomPad
+        ) {
+            hub.setPadding(sidePad, topPad, sidePad, bottomPad)
+        }
     }
 
     fun refreshAllLiveActivities(config: DxConfig? = configRef, force: Boolean = false) {

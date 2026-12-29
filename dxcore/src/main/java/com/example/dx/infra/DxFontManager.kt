@@ -6,6 +6,7 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.text.TextPaint
 import android.util.TypedValue
@@ -36,12 +37,17 @@ object DxFontManager {
     @Volatile private var hooksInstalled: Boolean = false
     @Volatile private var activeStyle: String = DxConfig.FONT_DEFAULT
     @Volatile private var activeFontScalePct: Int = 100
+    @Volatile private var activeUiScalePct: Int = 100
     @Volatile private var activeTypeface: Typeface? = null
     @Volatile private var styledTypefaces: Array<Typeface?> = arrayOfNulls(4)
+    @Volatile private var everModifiedFontOrScale: Boolean = false
 
     private val typefaceCache = ConcurrentHashMap<String, Typeface>()
     private val trackedActivities: MutableSet<Activity> =
         Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
+    private val lastTreeSweepMs: MutableMap<View, Long> =
+        Collections.synchronizedMap(WeakHashMap())
+    private const val TREE_SWEEP_THROTTLE_MS = 180L
 
     data class SavedCustomFont(
         val styleId: String,
@@ -97,10 +103,53 @@ object DxFontManager {
         override fun initialValue(): Boolean = false
     }
 
-    @Volatile private var nmGetPaintMethod: Method? = null
-    @Volatile private var neatGetPaintMethod: Method? = null
-    @Volatile private var neatSetTextSizeMethod: Method? = null
-    @Volatile private var neatSetTextSizeChecked: Boolean = false
+    private class CustomTextViewMethods(
+        val getPaint: Method?,
+        val setTextSize2: Method?,
+        val setTextSize1: Method?,
+        val getTextSize: Method?,
+        val setTypeface: Method?
+    )
+
+    private val customMethodCache = ConcurrentHashMap<Class<*>, CustomTextViewMethods>()
+
+    private fun resolveCustomMethods(cls: Class<*>): CustomTextViewMethods {
+        return customMethodCache.computeIfAbsent(cls) { c ->
+            fun findMethod(name: String, vararg params: Class<*>): Method? {
+                return try {
+                    c.getMethod(name, *params).apply { isAccessible = true }
+                } catch (_: Throwable) {
+                    var cur: Class<*>? = c
+                    while (cur != null && cur != View::class.java && cur != Any::class.java) {
+                        try {
+                            return cur.getDeclaredMethod(name, *params).apply { isAccessible = true }
+                        } catch (_: Throwable) {
+                        }
+                        cur = cur.superclass
+                    }
+                    null
+                }
+            }
+            CustomTextViewMethods(
+                getPaint = findMethod("getPaint"),
+                setTextSize2 = findMethod("setTextSize", Int::class.javaPrimitiveType!!, Float::class.javaPrimitiveType!!),
+                setTextSize1 = findMethod("setTextSize", Float::class.javaPrimitiveType!!),
+                getTextSize = findMethod("getTextSize"),
+                setTypeface = findMethod("setTypeface", Typeface::class.java)
+            )
+        }
+    }
+
+    private fun isCustomWeChatTextViewName(clsName: String): Boolean =
+        clsName.endsWith("NoMeasuredTextView") ||
+            clsName.contains("MMNeat7extView") ||
+            clsName.endsWith("NeatTextView")
+
+    private fun isPureDefaultNoOp(): Boolean =
+        !everModifiedFontOrScale &&
+            activeTypeface == null &&
+            activeStyle == DxConfig.FONT_DEFAULT &&
+            activeFontScalePct == 100
 
     private object NullTypefaceSentinel
 
@@ -112,6 +161,13 @@ object DxFontManager {
         (configRef?.getFontScalePct() ?: activeFontScalePct).coerceIn(80, 130)
 
     fun currentFontScaleFactor(): Float = currentFontScalePct() / 100f
+
+    fun currentUiScalePct(): Int =
+        (configRef?.getUiScalePct() ?: activeUiScalePct).coerceIn(80, 125)
+
+    fun currentUiScaleFactor(): Float = currentUiScalePct() / 100f
+
+    fun currentEffectiveScalePct(): Int = currentFontScalePct()
 
     internal fun computeScaledTextSizePx(basePx: Float, scalePct: Int): Float {
         if (basePx <= 0f || !basePx.isFinite()) return basePx
@@ -141,7 +197,11 @@ object DxFontManager {
         appContext = context.applicationContext ?: context
         configRef = config
         activeFontScalePct = config.getFontScalePct()
+        activeUiScalePct = config.getUiScalePct()
         reloadActiveFont(config.getAppFontStyle())
+        if (activeTypeface != null || activeFontScalePct != 100) {
+            everModifiedFontOrScale = true
+        }
 
         if (hooksInstalled) return
         hooksInstalled = true
@@ -211,12 +271,12 @@ object DxFontManager {
             )
             setSize2.isAccessible = true
             hooker.hook(OWNER_KEY, "dx.font.textview-set-size2", setSize2) { chain ->
-                if (inTextSizeApply.get() != true) {
+                if (inTextSizeApply.get() != true && !isPureDefaultNoOp()) {
                     val tv = chain.thisObject as? TextView
                     val unit = (chain.args.getOrNull(0) as? Number)?.toInt()
                     val rawSize = (chain.args.getOrNull(1) as? Number)?.toFloat()
                     if (tv != null && unit != null && rawSize != null && rawSize > 0f && rawSize.isFinite()) {
-                        val scalePct = currentFontScalePct()
+                        val scalePct = currentEffectiveScalePct()
                         val dm = tv.resources?.displayMetrics
                         if (dm != null && !shouldSkipFontScale(tv)) {
                             val basePx = TypedValue.applyDimension(unit, rawSize, dm)
@@ -253,11 +313,11 @@ object DxFontManager {
             ) { act ->
                 if (act.javaClass.name.startsWith("com.tencent.mm.")) {
                     trackedActivities.add(act)
-                    if (activeTypeface != null || currentFontScalePct() != 100) {
+                    if (!isPureDefaultNoOp()) {
                         act.window?.decorView?.post {
                             try {
                                 if (!act.isFinishing && !act.isDestroyed) {
-                                    act.window?.decorView?.let { applyToViewTree(it) }
+                                    act.window?.decorView?.let { applyToViewTree(it, force = false) }
                                 }
                             } catch (_: Throwable) {
                             }
@@ -271,7 +331,7 @@ object DxFontManager {
 
         DxLog.i(
             TAG,
-            "DxFontManager installed (activeStyle=$activeStyle, fontScalePct=$activeFontScalePct, customLoaded=${activeTypeface != null})"
+            "DxFontManager installed (activeStyle=$activeStyle, fontScalePct=$activeFontScalePct, uiScalePct=$activeUiScalePct, customLoaded=${activeTypeface != null})"
         )
     }
 
@@ -435,25 +495,42 @@ object DxFontManager {
     }
 
     fun onFontSettingChanged(style: String, extraRoot: View? = null) {
+        everModifiedFontOrScale = true
         reloadActiveFont(style)
-        configRef?.let { activeFontScalePct = it.getFontScalePct() }
-        extraRoot?.let { applyToViewTree(it) }
-        refreshTrackedActivities()
+        configRef?.let {
+            activeFontScalePct = it.getFontScalePct()
+            activeUiScalePct = it.getUiScalePct()
+        }
+        try {
+            DxHostBaseSdk.recordFontDiagnostics(
+                fontLabel = styleDisplayName(style),
+                metricsCalibrated = activeTypeface != null
+            )
+        } catch (_: Throwable) {
+        }
+        extraRoot?.let { applyToViewTree(it, force = true) }
+        refreshTrackedActivities(force = true)
     }
 
     fun onFontScaleChanged(scalePct: Int, extraRoot: View? = null) {
+        everModifiedFontOrScale = true
         activeFontScalePct = scalePct.coerceIn(80, 130)
-        extraRoot?.let { applyToViewTree(it) }
-        refreshTrackedActivities()
+        configRef?.let { activeUiScalePct = it.getUiScalePct() }
+        extraRoot?.let { applyToViewTree(it, force = true) }
+        refreshTrackedActivities(force = true)
     }
 
-    private fun refreshTrackedActivities() {
+    fun onUiScaleChanged(uiScalePct: Int, @Suppress("UNUSED_PARAMETER") extraRoot: View? = null) {
+        activeUiScalePct = uiScalePct.coerceIn(80, 125)
+    }
+
+    private fun refreshTrackedActivities(force: Boolean = true) {
         val acts = synchronized(trackedActivities) { trackedActivities.toList() }
         for (act in acts) {
             if (!act.isFinishing && !act.isDestroyed) {
                 act.runOnUiThread {
                     try {
-                        act.window?.decorView?.let { applyToViewTree(it) }
+                        act.window?.decorView?.let { applyToViewTree(it, force = force) }
                     } catch (_: Throwable) {
                     }
                 }
@@ -462,13 +539,16 @@ object DxFontManager {
     }
 
     fun applyToTextView(tv: TextView, applyScale: Boolean = true) {
+
+        if (isPureDefaultNoOp()) return
+
         val target = activeTypeface
-        val dp = tv.resources.displayMetrics.density
-        val isCompactSingleLine = tv.maxLines == 1 && tv.height in 1..(44f * dp).roundToInt()
-        if (isCompactSingleLine && tv.includeFontPadding) {
-            tv.includeFontPadding = false
-        }
         if (target != null) {
+            val dp = tv.resources.displayMetrics.density
+            val isCompactSingleLine = tv.maxLines == 1 && tv.height in 1..(44f * dp).roundToInt()
+            if (isCompactSingleLine && tv.includeFontPadding) {
+                tv.includeFontPadding = false
+            }
             val styleKey = activeStyle
             if (tv.getTag(TAG_KEY_FONT_APPLIED) != styleKey) {
                 if (tv.getTag(TAG_KEY_ORIG_TF) == null) {
@@ -507,7 +587,7 @@ object DxFontManager {
     private fun applyFontScaleToTextView(tv: TextView) {
         if (inTextSizeApply.get() == true) return
         if (shouldSkipFontScale(tv)) return
-        val scalePct = currentFontScalePct()
+        val scalePct = currentEffectiveScalePct()
         val savedBase = tv.getTag(TAG_BASE_TEXT_SIZE_PX) as? Float
         val appliedPct = tv.getTag(TAG_APPLIED_FONT_SCALE_PCT) as? Int
 
@@ -555,34 +635,41 @@ object DxFontManager {
     }
 
     fun applyToCustomTextView(v: View, applyScale: Boolean = true) {
+
+        if (isPureDefaultNoOp()) return
         val clsName = v.javaClass.name
-        val isNoMeasured = clsName.endsWith("NoMeasuredTextView")
-        val isNeat = !isNoMeasured && clsName.contains("MMNeat7extView")
-        if (!isNoMeasured && !isNeat) return
+        if (!isCustomWeChatTextViewName(clsName)) return
         try {
-            val getPaint = if (isNoMeasured) {
-                nmGetPaintMethod ?: v.javaClass.getMethod("getPaint").also { nmGetPaintMethod = it }
-            } else {
-                neatGetPaintMethod ?: v.javaClass.getMethod("getPaint").also { neatGetPaintMethod = it }
-            }
-            val paint = getPaint.invoke(v) as? TextPaint ?: return
+            val methods = resolveCustomMethods(v.javaClass)
+            val paint = methods.getPaint?.invoke(v) as? TextPaint
             var layoutChanged = false
 
             val target = activeTypeface
             if (target != null) {
                 val styleKey = activeStyle
-                if (v.getTag(TAG_KEY_FONT_APPLIED) != styleKey || paint.typeface !== target) {
+                if (v.getTag(TAG_KEY_FONT_APPLIED) != styleKey || (paint != null && paint.typeface !== target)) {
                     if (v.getTag(TAG_KEY_ORIG_TF) == null) {
-                        v.setTag(TAG_KEY_ORIG_TF, paint.typeface ?: NullTypefaceSentinel)
+                        v.setTag(TAG_KEY_ORIG_TF, paint?.typeface ?: NullTypefaceSentinel)
                     }
-                    paint.typeface = target
+                    if (methods.setTypeface != null) {
+                        try { methods.setTypeface.invoke(v, target) } catch (_: Throwable) {}
+                    }
+                    if (paint != null) {
+                        paint.typeface = target
+                    }
                     v.setTag(TAG_KEY_FONT_APPLIED, styleKey)
                     layoutChanged = true
                 }
             } else {
                 val saved = v.getTag(TAG_KEY_ORIG_TF)
                 if (saved != null) {
-                    paint.typeface = if (saved === NullTypefaceSentinel) null else saved as? Typeface
+                    val origTf = if (saved === NullTypefaceSentinel) null else saved as? Typeface
+                    if (methods.setTypeface != null) {
+                        try { methods.setTypeface.invoke(v, origTf) } catch (_: Throwable) {}
+                    }
+                    if (paint != null) {
+                        paint.typeface = origTf
+                    }
                     v.setTag(TAG_KEY_ORIG_TF, null)
                     v.setTag(TAG_KEY_FONT_APPLIED, null)
                     layoutChanged = true
@@ -590,12 +677,12 @@ object DxFontManager {
             }
 
             if (applyScale && !shouldSkipFontScale(v)) {
-                val scalePct = currentFontScalePct()
+                val scalePct = currentEffectiveScalePct()
                 val savedBase = v.getTag(TAG_BASE_TEXT_SIZE_PX) as? Float
                 val appliedPct = v.getTag(TAG_APPLIED_FONT_SCALE_PCT) as? Int
                 if (scalePct == 100) {
                     if (savedBase != null && savedBase > 0f && appliedPct != null && appliedPct != 100) {
-                        applyCustomViewTextSizePx(v, paint, isNeat, savedBase)
+                        applyCustomViewTextSizePx(v, paint, methods, savedBase)
                         layoutChanged = true
                     }
                     if (savedBase != null || appliedPct != null) {
@@ -603,7 +690,9 @@ object DxFontManager {
                         v.setTag(TAG_APPLIED_FONT_SCALE_PCT, null)
                     }
                 } else {
-                    val currentPx = paint.textSize
+                    val currentPx = (methods.getTextSize?.let {
+                        try { (it.invoke(v) as? Number)?.toFloat() } catch (_: Throwable) { null }
+                    }?.takeIf { it > 0f && it.isFinite() }) ?: paint?.textSize ?: 0f
                     if (currentPx > 0f && currentPx.isFinite()) {
                         val basePx = if (savedBase != null && savedBase > 0f && appliedPct != null) {
                             val expectedPrev = computeScaledTextSizePx(savedBase, appliedPct)
@@ -615,7 +704,7 @@ object DxFontManager {
                         if (appliedPct != scalePct || abs(currentPx - targetPx) > 0.5f) {
                             v.setTag(TAG_BASE_TEXT_SIZE_PX, basePx)
                             v.setTag(TAG_APPLIED_FONT_SCALE_PCT, scalePct)
-                            applyCustomViewTextSizePx(v, paint, isNeat, targetPx)
+                            applyCustomViewTextSizePx(v, paint, methods, targetPx)
                             layoutChanged = true
                         }
                     }
@@ -630,34 +719,58 @@ object DxFontManager {
         }
     }
 
-    private fun applyCustomViewTextSizePx(v: View, paint: TextPaint, isNeat: Boolean, targetPx: Float) {
-        if (isNeat) {
+    private fun applyCustomViewTextSizePx(
+        v: View,
+        paint: TextPaint?,
+        methods: CustomTextViewMethods,
+        targetPx: Float
+    ) {
+        val m2 = methods.setTextSize2
+        if (m2 != null) {
             try {
-                if (!neatSetTextSizeChecked) {
-                    neatSetTextSizeMethod = try {
-                        v.javaClass.getMethod("setTextSize", Int::class.javaPrimitiveType, Float::class.javaPrimitiveType)
-                    } catch (_: NoSuchMethodException) {
-                        null
-                    }
-                    neatSetTextSizeChecked = true
+                inTextSizeApply.set(true)
+                try {
+                    m2.invoke(v, TypedValue.COMPLEX_UNIT_PX, targetPx)
+                } finally {
+                    inTextSizeApply.set(false)
                 }
-                val m = neatSetTextSizeMethod
-                if (m != null) {
-                    inTextSizeApply.set(true)
-                    try {
-                        m.invoke(v, TypedValue.COMPLEX_UNIT_PX, targetPx)
-                    } finally {
-                        inTextSizeApply.set(false)
-                    }
-                    return
+                if (paint != null && abs(paint.textSize - targetPx) > 0.5f) {
+                    paint.textSize = targetPx
                 }
+                return
             } catch (_: Throwable) {
             }
         }
-        paint.textSize = targetPx
+        val m1 = methods.setTextSize1
+        if (m1 != null) {
+            try {
+                inTextSizeApply.set(true)
+                try {
+                    m1.invoke(v, targetPx)
+                } finally {
+                    inTextSizeApply.set(false)
+                }
+                if (paint != null && abs(paint.textSize - targetPx) > 0.5f) {
+                    paint.textSize = targetPx
+                }
+                return
+            } catch (_: Throwable) {
+            }
+        }
+        if (paint != null) {
+            paint.textSize = targetPx
+        }
     }
 
-    fun applyToViewTree(root: View, depth: Int = 0, applyScale: Boolean = true) {
+    fun applyToViewTree(root: View, depth: Int = 0, applyScale: Boolean = true, force: Boolean = false) {
+
+        if (isPureDefaultNoOp()) return
+        if (depth == 0 && !force) {
+            val now = SystemClock.uptimeMillis()
+            val prev = lastTreeSweepMs[root]
+            if (prev != null && (now - prev) < TREE_SWEEP_THROTTLE_MS) return
+            lastTreeSweepMs[root] = now
+        }
         if (depth > 36) return
         val effectiveScale = applyScale && root.getTag(TAG_SKIP_FONT_SCALE) != java.lang.Boolean.TRUE
         if (root is TextView) {
@@ -665,14 +778,14 @@ object DxFontManager {
             return
         }
         val clsName = root.javaClass.name
-        if (clsName.endsWith("NoMeasuredTextView") || clsName.contains("MMNeat7extView")) {
+        if (isCustomWeChatTextViewName(clsName)) {
             applyToCustomTextView(root, applyScale = effectiveScale)
             return
         }
         if (root is ViewGroup) {
             for (i in 0 until root.childCount) {
                 val c = root.getChildAt(i) ?: continue
-                applyToViewTree(c, depth + 1, effectiveScale)
+                applyToViewTree(c, depth + 1, effectiveScale, force = true)
             }
         } else {
             if (clsName.startsWith("com.example.dx.")) {

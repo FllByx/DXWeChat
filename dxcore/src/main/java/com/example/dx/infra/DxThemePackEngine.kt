@@ -1,23 +1,36 @@
 package com.example.dx.infra
 
+import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import com.example.dx.feature.bubbleTheme.BubbleThemeFeature
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 
 object DxThemePackEngine {
-    const val CURRENT_ENGINE_SCHEMA = 1
-    const val MAX_SUPPORTED_SCHEMA = 1
+    const val CURRENT_ENGINE_SCHEMA = 2
+    const val MAX_SUPPORTED_SCHEMA = 2
     const val MAX_MANIFEST_BYTES = 256 * 1024
     const val MAX_ZIP_ENTRY_BYTES = 8 * 1024 * 1024
-    const val MAX_ZIP_TOTAL_BYTES = 24 * 1024 * 1024
-    const val MAX_ZIP_ENTRIES = 128
+    const val MAX_ZIP_TOTAL_BYTES = 40 * 1024 * 1024
+    const val MAX_ZIP_ENTRIES = 512
     const val EXTERNAL_THEMES_DIR = "/storage/emulated/0/Android/media/com.tencent.mm/dx/themes"
+    const val V1_THEMES_DOWNLOAD_DIR = "/storage/emulated/0/Download/DX_1"
+    const val V1_THEMES_DISPLAY_PATH = "/sdcard/Download/DX_1"
 
     const val BUILTIN_DEFAULT_ID = "dotline_default"
     const val BUILTIN_MINIMAL_INK_ID = "minimal_ink_compact"
@@ -25,8 +38,11 @@ object DxThemePackEngine {
 
     private const val PREFS_STATE_NAME = "dx_theme_pack_state"
     private const val PREF_KEY_BACKUP_CODE = "pre_theme_backup_dx2"
+    private const val PREF_KEY_V2_BACKUP_CODE = "pre_v2_backup_dx2"
+    private const val PREF_KEY_V2_BACKUP_WALLPAPER = "pre_v2_backup_wallpaper"
+    private const val PREF_KEY_V2_BACKUP_FONT = "pre_v2_backup_font"
 
-    private val ID_REGEX = Regex("^[a-z0-9][a-z0-9_\\-]{1,47}$")
+    private val ID_REGEX = Regex("^[a-z0-9][a-z0-9_.\\-]{1,47}$")
     private val HEX_RGB_REGEX = Regex("^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$")
 
     private val FORBIDDEN_EXTENSIONS = setOf(
@@ -44,6 +60,13 @@ object DxThemePackEngine {
         DxConfig.ACCENT_SLATE, DxConfig.ACCENT_CUSTOM_RGB
     )
     private val VALID_RED_PACKET_STYLES = setOf(DxConfig.RED_PACKET_STYLE_SOLID, DxConfig.RED_PACKET_STYLE_TRANSPARENT)
+    private val VALID_APP_MSG_CARD_STYLES = setOf(DxConfig.APP_MSG_CARD_NATIVE, DxConfig.APP_MSG_CARD_FROSTED)
+    private val VALID_TAKEOVER_MODES = setOf(
+        DxHostBaseSdk.TAKEOVER_NONE,
+        DxHostBaseSdk.TAKEOVER_SKIN,
+        DxHostBaseSdk.TAKEOVER_SLOT,
+        DxHostBaseSdk.TAKEOVER_HEADLESS
+    )
     private val VALID_PATTERNS = setOf(
         DxConfig.PATTERN_DOT_GRID, DxConfig.PATTERN_SQUARE_GRID, DxConfig.PATTERN_DIAGONAL,
         DxConfig.PATTERN_CROSS_GRID, DxConfig.PATTERN_DOT_LINE, DxConfig.PATTERN_ISOMETRIC, DxConfig.PATTERN_NONE
@@ -92,10 +115,15 @@ object DxThemePackEngine {
         val version: String = "1.0.0",
         val description: String = "",
         val minDxCoreVersion: String = "1.0.0",
-        val engineSchema: Int = CURRENT_ENGINE_SCHEMA,
+        val engineSchema: Int = 1,
         val tags: List<String> = emptyList(),
-        val previewAccentHex: String? = null
-    )
+        val previewAccentHex: String? = null,
+        val takeoverMode: String = DxHostBaseSdk.TAKEOVER_NONE,
+        val disableBuiltinSlots: Set<String> = emptySet()
+    ) {
+
+        val minCoreVersion: String get() = minDxCoreVersion
+    }
 
     data class ThemeTokens(
         val appearanceMode: String? = null,
@@ -108,6 +136,13 @@ object DxThemePackEngine {
         val uiScalePct: Int? = null,
         val fontScalePct: Int? = null,
         val redPacketCardStyle: String? = null,
+        val redPacketBgHex: String? = null,
+        val redPacketOpenedBgHex: String? = null,
+        val redPacketBorderHex: String? = null,
+        val redPacketWatermarkIconKey: String? = null,
+        val defaultChatTextColorSelfHex: String? = null,
+        val defaultChatTextColorOtherHex: String? = null,
+        val appMsgCardStyle: String? = null,
         val patternStyle: String? = null,
         val patternTint: String? = null,
         val patternScalePct: Int? = null,
@@ -179,7 +214,20 @@ object DxThemePackEngine {
         val fontEntry: String? = null,
         val outgoingBubble9Patch: String? = null,
         val incomingBubble9Patch: String? = null,
+        val incomingBubble9PatchDark: String? = null,
+        val incomingBubble9PatchLight: String? = null,
+        val outgoingBubble9PatchDark: String? = null,
+        val outgoingBubble9PatchLight: String? = null,
         val iconOverrides: Map<String, String> = emptyMap()
+    )
+
+    data class V2MountResult(
+        val ok: Boolean,
+        val packId: String = "",
+        val packName: String = "",
+        val packVersion: String = "",
+        val takeoverMode: String = DxHostBaseSdk.TAKEOVER_NONE,
+        val message: String = ""
     )
 
     data class DxThemePack(
@@ -190,7 +238,10 @@ object DxThemePackEngine {
         val interactions: ThemeInteractions = ThemeInteractions(),
         val assets: ThemeAssets = ThemeAssets(),
         val sourcePath: String = "",
-        val isBuiltIn: Boolean = false
+        val isBuiltIn: Boolean = false,
+        val slotOverrides: Map<DxUiSlotId, String> = emptyMap(),
+        val interactionRules: Map<DxUiSlotId, String> = emptyMap(),
+        val mountedAssets: DxMountedThemeAssets? = null
     )
 
     data class ApplyThemeResult(
@@ -198,17 +249,45 @@ object DxThemePackEngine {
         val packName: String,
         val appliedFields: Int,
         val backupSnapshotCode: String?,
-        val summary: String
+        val summary: String,
+        val success: Boolean = true,
+        val errorMessage: String? = null,
+        val mountedAssets: DxMountedThemeAssets? = null
     )
 
     data class RestoreThemeResult(
         val restoredFromSnapshot: Boolean,
-        val summary: String
+        val summary: String,
+        val success: Boolean = true,
+        val errorMessage: String? = null
+    )
+
+    data class ScannedV1ThemeEntry(
+        val displayName: String,
+        val sizeBytes: Long,
+        val filePath: String?,
+        val contentUri: Uri?,
+        val sourceDirLabel: String
+    )
+
+    data class ExportedThemePackResult(
+        val localFile: File,
+        val v1DownloadDisplayPath: String?,
+        val jsonManifest: String
     )
 
     @Volatile private var activeThemePack: DxThemePack? = null
 
     private val memorySnapshots: MutableMap<DxConfig, String> =
+        Collections.synchronizedMap(WeakHashMap())
+
+    private data class V2MemoryBackup(
+        val configCode: String,
+        val wallpaperPath: String,
+        val fontStyle: String
+    )
+
+    private val memoryV2Backups: MutableMap<DxConfig, V2MemoryBackup> =
         Collections.synchronizedMap(WeakHashMap())
 
     fun getActiveThemePack(): DxThemePack? = activeThemePack
@@ -461,20 +540,272 @@ object DxThemePackEngine {
         return result
     }
 
-    fun scanLocalThemePacks(dir: File = File(EXTERNAL_THEMES_DIR)): List<DxThemePack> {
-        if (!dir.exists() || !dir.isDirectory) return emptyList()
-        val files = dir.listFiles()?.filter {
-            it.isFile && (it.name.endsWith(".dxtheme", true) || it.name.endsWith(".json", true))
-        }?.sortedBy { it.name.lowercase() } ?: return emptyList()
-
-        val packs = ArrayList<DxThemePack>(files.size)
-        for (f in files) {
-            parseFromFile(f).onSuccess { packs.add(it) }
+    fun ensureV1DownloadThemesDir(): File {
+        val dir = File(V1_THEMES_DOWNLOAD_DIR)
+        try {
+            if (!dir.exists()) dir.mkdirs()
+        } catch (_: Throwable) {
         }
+        return dir
+    }
+
+    internal fun isSupportedV1ThemeFileName(name: String): Boolean {
+        val lower = name.trim().lowercase()
+        return lower.endsWith(".dxtheme") || lower.endsWith(".zip") || lower.endsWith(".json")
+    }
+
+    internal fun isExactV1DownloadRelativePath(relativePath: String?): Boolean {
+        if (relativePath.isNullOrBlank()) return false
+        val norm = relativePath.replace('\\', '/').trim().trimStart('/')
+        return norm.equals("Download/DX_1/", ignoreCase = true) ||
+            norm.equals("Download/DX_1", ignoreCase = true)
+    }
+
+    fun scanV1DownloadFolderEntries(
+        context: Context,
+        fallbackDir: File? = null
+    ): List<ScannedV1ThemeEntry> {
+        val v1Dir = ensureV1DownloadThemesDir()
+        val results = ArrayList<ScannedV1ThemeEntry>()
+        val seenDx1Names = HashSet<String>()
+        val seenCanonicalPaths = HashSet<String>()
+
+        collectStrictDirEntries(
+            dir = v1Dir,
+            sourceLabel = "DX_1",
+            out = results,
+            seenNamesInDir = seenDx1Names,
+            seenCanonicalPaths = seenCanonicalPaths
+        )
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            queryMediaStoreV1DownloadEntries(
+                context = context,
+                out = results,
+                seenDx1Names = seenDx1Names,
+                seenCanonicalPaths = seenCanonicalPaths
+            )
+        }
+
+        results.sortBy { it.displayName.lowercase() }
+
+        if (fallbackDir != null && fallbackDir.isDirectory) {
+            val v1Canon = runCatching { v1Dir.canonicalPath }.getOrDefault(v1Dir.absolutePath)
+            val fbCanon = runCatching { fallbackDir.canonicalPath }.getOrDefault(fallbackDir.absolutePath)
+            if (fbCanon != v1Canon) {
+                val fallbackEntries = ArrayList<ScannedV1ThemeEntry>()
+                collectStrictDirEntries(
+                    dir = fallbackDir,
+                    sourceLabel = "应用目录",
+                    out = fallbackEntries,
+                    seenNamesInDir = HashSet(),
+                    seenCanonicalPaths = seenCanonicalPaths
+                )
+                fallbackEntries.sortBy { it.displayName.lowercase() }
+                results.addAll(fallbackEntries)
+            }
+        }
+
+        return results
+    }
+
+    internal fun scanV1DownloadFolderEntriesForTesting(
+        v1Dir: File,
+        fallbackDir: File? = null
+    ): List<ScannedV1ThemeEntry> {
+        val results = ArrayList<ScannedV1ThemeEntry>()
+        val seenDx1Names = HashSet<String>()
+        val seenCanonicalPaths = HashSet<String>()
+
+        collectStrictDirEntries(
+            dir = v1Dir,
+            sourceLabel = "DX_1",
+            out = results,
+            seenNamesInDir = seenDx1Names,
+            seenCanonicalPaths = seenCanonicalPaths
+        )
+        results.sortBy { it.displayName.lowercase() }
+
+        if (fallbackDir != null && fallbackDir.isDirectory) {
+            val v1Canon = runCatching { v1Dir.canonicalPath }.getOrDefault(v1Dir.absolutePath)
+            val fbCanon = runCatching { fallbackDir.canonicalPath }.getOrDefault(fallbackDir.absolutePath)
+            if (fbCanon != v1Canon) {
+                val fallbackEntries = ArrayList<ScannedV1ThemeEntry>()
+                collectStrictDirEntries(
+                    dir = fallbackDir,
+                    sourceLabel = "应用目录",
+                    out = fallbackEntries,
+                    seenNamesInDir = HashSet(),
+                    seenCanonicalPaths = seenCanonicalPaths
+                )
+                fallbackEntries.sortBy { it.displayName.lowercase() }
+                results.addAll(fallbackEntries)
+            }
+        }
+        return results
+    }
+
+    private fun collectStrictDirEntries(
+        dir: File,
+        sourceLabel: String,
+        out: MutableList<ScannedV1ThemeEntry>,
+        seenNamesInDir: MutableSet<String>,
+        seenCanonicalPaths: MutableSet<String>
+    ) {
+        if (!dir.exists() || !dir.isDirectory) return
+        val children = try { dir.listFiles() } catch (_: Throwable) { null } ?: return
+        for (f in children) {
+            if (!f.isFile || !f.canRead()) continue
+            val name = f.name
+            if (!isSupportedV1ThemeFileName(name)) continue
+            val size = f.length()
+            if (size <= 0L) continue
+            val canon = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
+            if (!seenCanonicalPaths.add(canon)) continue
+            if (!seenNamesInDir.add(name.lowercase())) continue
+            out.add(
+                ScannedV1ThemeEntry(
+                    displayName = name,
+                    sizeBytes = size,
+                    filePath = f.absolutePath,
+                    contentUri = null,
+                    sourceDirLabel = sourceLabel
+                )
+            )
+        }
+    }
+
+    private fun queryMediaStoreV1DownloadEntries(
+        context: Context,
+        out: MutableList<ScannedV1ThemeEntry>,
+        seenDx1Names: MutableSet<String>,
+        seenCanonicalPaths: MutableSet<String>
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val resolver = try { context.contentResolver } catch (_: Throwable) { null } ?: return
+        val collections = listOf(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            MediaStore.Files.getContentUri("external")
+        )
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.RELATIVE_PATH
+        )
+        val selection = "(${MediaStore.MediaColumns.RELATIVE_PATH} = ? OR ${MediaStore.MediaColumns.RELATIVE_PATH} = ?)"
+        val selectionArgs = arrayOf("Download/DX_1/", "Download/DX_1")
+        val sortOrder = "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+
+        for (collection in collections) {
+            try {
+                resolver.query(collection, projection, selection, selectionArgs, sortOrder)?.use { cursor ->
+                    val idxId = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                    val idxName = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val idxSize = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    val idxRel = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                    if (idxId < 0 || idxName < 0) return@use
+
+                    while (cursor.moveToNext()) {
+                        val relPath = if (idxRel >= 0) cursor.getString(idxRel) else null
+                        if (!isExactV1DownloadRelativePath(relPath)) continue
+
+                        val displayName = cursor.getString(idxName)?.trim().orEmpty()
+                        if (displayName.isEmpty() || !isSupportedV1ThemeFileName(displayName)) continue
+                        if (!seenDx1Names.add(displayName.lowercase())) continue
+
+                        val id = cursor.getLong(idxId)
+                        val size = if (idxSize >= 0) cursor.getLong(idxSize).coerceAtLeast(0L) else 0L
+                        val contentUri = ContentUris.withAppendedId(collection, id)
+                        val directCandidate = File(V1_THEMES_DOWNLOAD_DIR, displayName)
+                        val readableDirectPath = if (directCandidate.isFile && directCandidate.canRead()) {
+                            val canon = runCatching { directCandidate.canonicalPath }.getOrDefault(directCandidate.absolutePath)
+                            seenCanonicalPaths.add(canon)
+                            directCandidate.absolutePath
+                        } else {
+                            null
+                        }
+                        out.add(
+                            ScannedV1ThemeEntry(
+                                displayName = displayName,
+                                sizeBytes = size,
+                                filePath = readableDirectPath,
+                                contentUri = contentUri,
+                                sourceDirLabel = "DX_1"
+                            )
+                        )
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun scanLocalThemePacks(dir: File = File(EXTERNAL_THEMES_DIR)): List<DxThemePack> =
+        scanLocalThemePacksWithV1Dir(dir = dir, v1Dir = File(V1_THEMES_DOWNLOAD_DIR))
+
+    internal fun scanLocalThemePacksWithV1Dir(dir: File, v1Dir: File): List<DxThemePack> {
+        val packs = ArrayList<DxThemePack>()
+        val seenIds = HashSet<String>()
+        val seenDirs = HashSet<String>()
+
+        fun scanSingleDirStrict(target: File) {
+            if (!target.exists() || !target.isDirectory) return
+            val canonDir = runCatching { target.canonicalPath }.getOrDefault(target.absolutePath)
+            if (!seenDirs.add(canonDir)) return
+            val files = target.listFiles()?.filter {
+                it.isFile && isSupportedV1ThemeFileName(it.name)
+            }?.sortedBy { it.name.lowercase() } ?: return
+            for (f in files) {
+                parseFromFile(f).onSuccess { pack ->
+                    if (seenIds.add(pack.manifest.id)) {
+                        packs.add(pack)
+                    }
+                }
+            }
+        }
+
+        scanSingleDirStrict(dir)
+        scanSingleDirStrict(v1Dir)
         return packs
     }
 
-    fun parseFromFile(file: File): Result<DxThemePack> = runCatching {
+    private val SEMVER_REGEX = Regex("^v?(\\d+)(?:\\.(\\d+))?(?:\\.(\\d+))?(?:[\\-+].*)?$")
+
+    internal fun compareSemVer(a: String, b: String): Int {
+        val pa = parseSemVerParts(a)
+        val pb = parseSemVerParts(b)
+        for (i in 0 until 3) {
+            if (pa[i] != pb[i]) return pa[i].compareTo(pb[i])
+        }
+        return 0
+    }
+
+    private fun parseSemVerParts(raw: String): IntArray {
+        val trimmed = raw.trim()
+        val m = SEMVER_REGEX.matchEntire(trimmed)
+            ?: throw IllegalArgumentException("版本号格式无效：$raw")
+        val major = m.groupValues[1].toIntOrNull() ?: throw IllegalArgumentException("版本号无效：$raw")
+        val minor = m.groupValues[2].takeIf { it.isNotEmpty() }?.toIntOrNull() ?: 0
+        val patch = m.groupValues[3].takeIf { it.isNotEmpty() }?.toIntOrNull() ?: 0
+        return intArrayOf(major, minor, patch)
+    }
+
+    fun checkCoreVersionCompatibility(
+        minRequired: String,
+        currentCoreVersion: String = DxConstants.MODULE_VERSION
+    ): Result<Unit> = runCatching {
+        val req = minRequired.trim().ifBlank { "1.0.0" }
+        val cur = currentCoreVersion.trim().ifBlank { DxConstants.MODULE_VERSION }
+        if (compareSemVer(cur, req) < 0) {
+            throw IllegalArgumentException("主题包需要 DX 核心版本 >= $req（当前 $cur）")
+        }
+    }
+
+    fun parseFromFile(
+        file: File,
+        currentCoreVersion: String = DxConstants.MODULE_VERSION
+    ): Result<DxThemePack> = runCatching {
         require(file.isFile && file.canRead()) { "主题包文件不存在或不可读：${file.name}" }
         val len = file.length()
         require(len in 2L..MAX_ZIP_TOTAL_BYTES.toLong()) { "主题包体积异常（$len 字节）" }
@@ -483,30 +814,53 @@ object DxThemePackEngine {
         val read = file.inputStream().use { it.read(magic) }
         val isZip = read >= 2 && magic[0] == 0x50.toByte() && magic[1] == 0x4B.toByte()
         if (isZip) {
-            parseFromZipBytes(file.readBytes(), sourcePath = file.absolutePath).getOrThrow()
+            parseFromZipBytes(
+                zipBytes = file.readBytes(),
+                sourcePath = file.absolutePath,
+                currentCoreVersion = currentCoreVersion
+            ).getOrThrow()
         } else {
             require(len <= MAX_MANIFEST_BYTES) { "JSON 主题清单超过 ${MAX_MANIFEST_BYTES / 1024}KB 限制" }
             val text = file.readText(Charsets.UTF_8)
-            parseFromJson(text, sourcePath = file.absolutePath, isBuiltIn = false).getOrThrow()
+            parseFromJson(
+                rawJson = text,
+                sourcePath = file.absolutePath,
+                isBuiltIn = false,
+                currentCoreVersion = currentCoreVersion
+            ).getOrThrow()
         }
     }
 
     fun parseFromJson(
         rawJson: String,
         sourcePath: String = "",
-        isBuiltIn: Boolean = false
+        isBuiltIn: Boolean = false,
+        currentCoreVersion: String = DxConstants.MODULE_VERSION
     ): Result<DxThemePack> = runCatching {
         val rawBytes = rawJson.toByteArray(Charsets.UTF_8)
         require(rawBytes.size in 2..MAX_MANIFEST_BYTES) { "主题清单体积超出安全上限" }
         val root = JSONObject(rawJson)
         val manifestObj = root.optJSONObject("manifest") ?: root
-        val manifest = parseManifest(manifestObj)
-        val tokens = root.optJSONObject("tokens")?.let { parseTokens(it) } ?: ThemeTokens()
-        val layout = root.optJSONObject("layout")?.let { parseLayout(it) } ?: ThemeLayout()
-        val motion = root.optJSONObject("motion")?.let { parseMotion(it) } ?: ThemeMotion()
-        val interactions = root.optJSONObject("interactions")?.let { parseInteractions(it) } ?: ThemeInteractions()
-        val assets = (root.optJSONObject("assets") ?: root.optJSONObject("patterns"))
-            ?.let { parseAssets(it, archiveEntries = null) } ?: ThemeAssets()
+        val manifest = parseManifest(manifestObj, currentCoreVersion)
+
+        val flatConfig = root.optJSONObject("config") ?: manifestObj.optJSONObject("config")
+        val tokensObj = mergeJsonObjects(extractSectionFromFlatConfig(flatConfig, TOKEN_KEYS), root.optJSONObject("tokens"))
+        val layoutObj = mergeJsonObjects(extractSectionFromFlatConfig(flatConfig, LAYOUT_KEYS), root.optJSONObject("layout"))
+        val motionObj = mergeJsonObjects(extractSectionFromFlatConfig(flatConfig, MOTION_KEYS), root.optJSONObject("motion"))
+        val interactionsObj = mergeJsonObjects(
+            extractSectionFromFlatConfig(flatConfig, INTERACTION_KEYS),
+            root.optJSONObject("interactions")
+        )
+        val baseAssetsObj = root.optJSONObject("assets") ?: root.optJSONObject("patterns")
+        val mergedAssetsObj = mergeIconMapIntoAssets(baseAssetsObj, root.optJSONObject("iconMap") ?: manifestObj.optJSONObject("iconMap"))
+
+        val tokens = tokensObj?.let { parseTokens(it) } ?: ThemeTokens()
+        val layout = layoutObj?.let { parseLayout(it) } ?: ThemeLayout()
+        val motion = motionObj?.let { parseMotion(it) } ?: ThemeMotion()
+        val interactions = interactionsObj?.let { parseInteractions(it) } ?: ThemeInteractions()
+        val assets = mergedAssetsObj?.let { parseAssets(it, archiveEntries = null) } ?: ThemeAssets()
+        val slotOverrides = parseSlotJsonMap(root.optJSONObject("slotOverrides") ?: manifestObj.optJSONObject("slotOverrides"))
+        val interactionRules = parseSlotJsonMap(root.optJSONObject("interactionRules") ?: manifestObj.optJSONObject("interactionRules"))
 
         DxThemePack(
             manifest = manifest,
@@ -516,13 +870,16 @@ object DxThemePackEngine {
             interactions = interactions,
             assets = assets,
             sourcePath = sourcePath,
-            isBuiltIn = isBuiltIn
+            isBuiltIn = isBuiltIn,
+            slotOverrides = slotOverrides,
+            interactionRules = interactionRules
         )
     }
 
     fun parseFromZipBytes(
         zipBytes: ByteArray,
-        sourcePath: String = ""
+        sourcePath: String = "",
+        currentCoreVersion: String = DxConstants.MODULE_VERSION
     ): Result<DxThemePack> = runCatching {
         require(zipBytes.size in 22..MAX_ZIP_TOTAL_BYTES) { "ZIP 主题包体积不合法" }
 
@@ -575,19 +932,38 @@ object DxThemePackEngine {
             ?: throw IllegalArgumentException("主题包缺少必需的 manifest.json")
         val manifestRoot = JSONObject(manifestRaw)
         val manifestObj = manifestRoot.optJSONObject("manifest") ?: manifestRoot
-        val manifest = parseManifest(manifestObj)
+        val manifest = parseManifest(manifestObj, currentCoreVersion)
 
-        val tokensObj = mergeJsonObjects(manifestRoot.optJSONObject("tokens"), jsonEntries["tokens.json"]?.let(::JSONObject))
-        val layoutObj = mergeJsonObjects(manifestRoot.optJSONObject("layout"), jsonEntries["layout.json"]?.let(::JSONObject))
-        val motionObj = mergeJsonObjects(manifestRoot.optJSONObject("motion"), jsonEntries["motion.json"]?.let(::JSONObject))
+        val flatConfig = manifestRoot.optJSONObject("config") ?: manifestObj.optJSONObject("config")
+        val tokensObj = mergeJsonObjects(
+            mergeJsonObjects(extractSectionFromFlatConfig(flatConfig, TOKEN_KEYS), manifestRoot.optJSONObject("tokens")),
+            jsonEntries["tokens.json"]?.let(::JSONObject)
+        )
+        val layoutObj = mergeJsonObjects(
+            mergeJsonObjects(extractSectionFromFlatConfig(flatConfig, LAYOUT_KEYS), manifestRoot.optJSONObject("layout")),
+            jsonEntries["layout.json"]?.let(::JSONObject)
+        )
+        val motionObj = mergeJsonObjects(
+            mergeJsonObjects(extractSectionFromFlatConfig(flatConfig, MOTION_KEYS), manifestRoot.optJSONObject("motion")),
+            jsonEntries["motion.json"]?.let(::JSONObject)
+        )
         val interactionsObj = mergeJsonObjects(
-            manifestRoot.optJSONObject("interactions"),
+            mergeJsonObjects(extractSectionFromFlatConfig(flatConfig, INTERACTION_KEYS), manifestRoot.optJSONObject("interactions")),
             jsonEntries["interactions.json"]?.let(::JSONObject)
         )
-        val assetsObj = mergeJsonObjects(
+        val rawAssetsObj = mergeJsonObjects(
             manifestRoot.optJSONObject("assets") ?: manifestRoot.optJSONObject("patterns"),
             (jsonEntries["assets.json"] ?: jsonEntries["patterns.json"])?.let(::JSONObject)
         )
+        val mergedAssetsObj = mergeIconMapIntoAssets(
+            rawAssetsObj,
+            manifestRoot.optJSONObject("iconMap") ?: manifestObj.optJSONObject("iconMap")
+        )
+        val declaredAssets = mergedAssetsObj?.let { parseAssets(it, archiveEntries = allEntryPaths) } ?: ThemeAssets()
+        val discoveredAssets = autoDiscoverZipAssets(declaredAssets, allEntryPaths)
+
+        val slotOverrides = parseSlotJsonMap(manifestRoot.optJSONObject("slotOverrides") ?: manifestObj.optJSONObject("slotOverrides"))
+        val interactionRules = parseSlotJsonMap(manifestRoot.optJSONObject("interactionRules") ?: manifestObj.optJSONObject("interactionRules"))
 
         DxThemePack(
             manifest = manifest,
@@ -595,10 +971,488 @@ object DxThemePackEngine {
             layout = layoutObj?.let { parseLayout(it) } ?: ThemeLayout(),
             motion = motionObj?.let { parseMotion(it) } ?: ThemeMotion(),
             interactions = interactionsObj?.let { parseInteractions(it) } ?: ThemeInteractions(),
-            assets = assetsObj?.let { parseAssets(it, archiveEntries = allEntryPaths) } ?: ThemeAssets(),
+            assets = discoveredAssets,
             sourcePath = sourcePath,
-            isBuiltIn = false
+            isBuiltIn = false,
+            slotOverrides = slotOverrides,
+            interactionRules = interactionRules
         )
+    }
+
+    fun extractZipThemePack(
+        zipBytes: ByteArray,
+        mountRootDir: File,
+        sourcePath: String = "",
+        currentCoreVersion: String = DxConstants.MODULE_VERSION
+    ): Result<Pair<DxThemePack, DxMountedThemeAssets>> = runCatching {
+        val parsed = parseFromZipBytes(
+            zipBytes = zipBytes,
+            sourcePath = sourcePath,
+            currentCoreVersion = currentCoreVersion
+        ).getOrThrow()
+
+        if (!mountRootDir.exists()) mountRootDir.mkdirs()
+        val stagingDir = File(mountRootDir, ".${parsed.manifest.id}_staging_${System.nanoTime()}")
+        val finalDir = File(mountRootDir, parsed.manifest.id)
+        stagingDir.mkdirs()
+
+        val canonicalStageRoot = stagingDir.canonicalFile
+        val stagePrefix = canonicalStageRoot.path + File.separator
+
+        try {
+            var entryCount = 0
+            var totalBytes = 0L
+            ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+                while (true) {
+                    val entry = zis.nextEntry ?: break
+                    entryCount++
+                    require(entryCount <= MAX_ZIP_ENTRIES) { "主题包内文件数量超过上限 ($MAX_ZIP_ENTRIES)" }
+
+                    val normalizedName = entry.name.trimEnd('/')
+                    if (entry.isDirectory) {
+                        if (normalizedName.isNotEmpty()) validateSafeDirectoryPath(normalizedName)
+                        zis.closeEntry()
+                        continue
+                    }
+
+                    validateSafeRelativePath(normalizedName)
+                    val destFile = File(stagingDir, normalizedName)
+                    val canonicalDest = destFile.canonicalFile
+                    require(canonicalDest.path.startsWith(stagePrefix)) {
+                        "安全拦截：检测到 Zip Slip 路径穿越（$normalizedName）"
+                    }
+
+                    destFile.parentFile?.mkdirs()
+                    val limit = if (normalizedName.endsWith(".json", true)) MAX_MANIFEST_BYTES else MAX_ZIP_ENTRY_BYTES
+                    val buf = ByteArray(4096)
+                    var entrySize = 0L
+                    FileOutputStream(destFile).use { fos ->
+                        while (true) {
+                            val n = zis.read(buf)
+                            if (n <= 0) break
+                            entrySize += n
+                            totalBytes += n
+                            require(entrySize <= limit) { "主题包单文件超限：$normalizedName" }
+                            require(totalBytes <= MAX_ZIP_TOTAL_BYTES) { "主题包解压总大小超限（防压缩炸弹）" }
+                            fos.write(buf, 0, n)
+                        }
+                    }
+                    zis.closeEntry()
+                }
+            }
+
+            if (finalDir.exists()) finalDir.deleteRecursively()
+            if (!stagingDir.renameTo(finalDir)) {
+                stagingDir.copyRecursively(finalDir, overwrite = true)
+                stagingDir.deleteRecursively()
+            }
+        } catch (t: Throwable) {
+            try { stagingDir.deleteRecursively() } catch (_: Throwable) {}
+            throw t
+        }
+
+        val canonicalFinalRoot = finalDir.canonicalFile
+        val finalPrefix = canonicalFinalRoot.path + File.separator
+        fun resolveMountedFile(relPath: String?): String? {
+            if (relPath.isNullOrBlank()) return null
+            val candidate = File(finalDir, relPath).canonicalFile
+            if (!candidate.path.startsWith(finalPrefix) || !candidate.isFile) return null
+            return candidate.absolutePath
+        }
+
+        val mountedIcons = LinkedHashMap<String, String>()
+        for ((iconKey, relOrValue) in parsed.assets.iconOverrides) {
+            resolveMountedFile(relOrValue)?.let { absPath ->
+                mountedIcons[iconKey] = absPath
+            }
+        }
+
+        val mounted = DxMountedThemeAssets(
+            packId = parsed.manifest.id,
+            rootDir = finalDir.absolutePath,
+            wallpaperPath = resolveMountedFile(parsed.assets.wallpaperEntry),
+            bubbleFromPath = resolveMountedFile(parsed.assets.incomingBubble9Patch),
+            bubbleToPath = resolveMountedFile(parsed.assets.outgoingBubble9Patch),
+            fontPath = resolveMountedFile(parsed.assets.fontEntry),
+            iconFiles = mountedIcons,
+            incomingBubbleDarkPath = resolveMountedFile(parsed.assets.incomingBubble9PatchDark),
+            incomingBubbleLightPath = resolveMountedFile(parsed.assets.incomingBubble9PatchLight),
+            outgoingBubbleDarkPath = resolveMountedFile(parsed.assets.outgoingBubble9PatchDark),
+            outgoingBubbleLightPath = resolveMountedFile(parsed.assets.outgoingBubble9PatchLight)
+        )
+        parsed.copy(mountedAssets = mounted) to mounted
+    }
+
+    fun importAndApplyThemeFile(
+        file: File,
+        config: DxConfig,
+        context: Context? = null,
+        mountRootDir: File? = null,
+        currentCoreVersion: String = DxConstants.MODULE_VERSION
+    ): Result<ApplyThemeResult> = runCatching {
+        if (DxHostBaseSdk.isV2ModulePackActive()) {
+            val activeV2 = DxHostBaseSdk.getActiveV2Summary()
+            val label = activeV2?.let { "「${it.packName}」(${it.takeoverMode})" } ?: "V2 模块主题包"
+            throw IllegalStateException("当前正由 $label 接管（V2 优先级高于微信内 V1 主题），请先在模块管理器卸载或停用 V2 包后再切换微信内主题。")
+        }
+        val pack = parseFromFile(file, currentCoreVersion).getOrThrow()
+        val res = applyThemePack(
+            pack = pack,
+            config = config,
+            context = context,
+            mountBaseDir = mountRootDir,
+            currentCoreVersion = currentCoreVersion
+        )
+        if (!res.success) {
+            throw IllegalArgumentException(res.errorMessage ?: res.summary)
+        }
+        res
+    }
+
+    fun importThemePack(
+        file: File,
+        config: DxConfig,
+        context: Context? = null,
+        mountRootDir: File? = null,
+        currentCoreVersion: String = DxConstants.MODULE_VERSION
+    ): Result<ApplyThemeResult> = importAndApplyThemeFile(
+        file = file,
+        config = config,
+        context = context,
+        mountRootDir = mountRootDir,
+        currentCoreVersion = currentCoreVersion
+    )
+
+    fun importAndApplyThemeUri(
+        context: Context,
+        uri: Uri,
+        config: DxConfig,
+        themesDir: File
+    ): ApplyThemeResult {
+        if (DxHostBaseSdk.isV2ModulePackActive()) {
+            val activeV2 = DxHostBaseSdk.getActiveV2Summary()
+            val label = activeV2?.let { "「${it.packName}」(${it.takeoverMode})" } ?: "V2 模块主题包"
+            val msg = "当前正由 $label 接管（V2 优先级高于微信内 V1 主题），请先在模块管理器卸载或停用 V2 包后再切换微信内主题。"
+            return ApplyThemeResult(
+                packId = "",
+                packName = "",
+                appliedFields = 0,
+                backupSnapshotCode = null,
+                summary = msg,
+                success = false,
+                errorMessage = msg
+            )
+        }
+
+        val rawDisplayName = resolveUriDisplayName(context, uri)
+        val effectiveThemesDir = try {
+            if (!themesDir.exists()) themesDir.mkdirs()
+            if (themesDir.isDirectory && themesDir.canWrite()) themesDir else File(context.filesDir, "dx/themes").apply { mkdirs() }
+        } catch (_: Throwable) {
+            File(context.filesDir, "dx/themes").apply { mkdirs() }
+        }
+
+        val tempFile = File(effectiveThemesDir, ".import_staging_${System.nanoTime()}.tmp")
+        return try {
+            val inputStream = try {
+                context.contentResolver.openInputStream(uri)
+            } catch (_: Throwable) {
+                if (uri.scheme.equals("file", ignoreCase = true) && !uri.path.isNullOrBlank()) {
+                    File(uri.path!!).inputStream()
+                } else {
+                    null
+                }
+            } ?: return ApplyThemeResult(
+                packId = "",
+                packName = rawDisplayName,
+                appliedFields = 0,
+                backupSnapshotCode = null,
+                summary = "无法读取所选主题文件（请确认文件未删除或重试）",
+                success = false,
+                errorMessage = "无法打开输入流：$uri"
+            )
+
+            var totalRead = 0L
+            inputStream.use { ins ->
+                FileOutputStream(tempFile).use { fos ->
+                    val buf = ByteArray(8192)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        totalRead += n
+                        require(totalRead <= MAX_ZIP_TOTAL_BYTES.toLong()) {
+                            "所选主题包体积超出安全上限（${MAX_ZIP_TOTAL_BYTES / (1024 * 1024)}MB）"
+                        }
+                        fos.write(buf, 0, n)
+                    }
+                    fos.flush()
+                }
+            }
+            require(totalRead >= 2L) { "所选主题包为空或内容损坏" }
+
+            val parsed = parseFromFile(tempFile).getOrThrow()
+            val ext = when {
+                rawDisplayName.endsWith(".dxtheme", ignoreCase = true) -> ".dxtheme"
+                rawDisplayName.endsWith(".zip", ignoreCase = true) -> ".zip"
+                rawDisplayName.endsWith(".json", ignoreCase = true) -> ".json"
+                isZipFile(tempFile) -> ".dxtheme"
+                else -> ".json"
+            }
+            val cleanStem = rawDisplayName
+                .substringAfterLast('/')
+                .substringAfterLast('\\')
+                .substringAfterLast(':')
+                .substringBeforeLast('.', rawDisplayName)
+                .replace(Regex("[^a-zA-Z0-9_\\-.\\u4e00-\\u9fa5]"), "_")
+                .trim('_', '.', ' ')
+                .take(64)
+                .ifBlank { parsed.manifest.id }
+
+            val finalFile = File(effectiveThemesDir, "$cleanStem$ext")
+            if (finalFile.exists()) finalFile.delete()
+            if (!tempFile.renameTo(finalFile)) {
+                tempFile.copyTo(finalFile, overwrite = true)
+                tempFile.delete()
+            }
+
+            importAndApplyThemeFile(
+                file = finalFile,
+                config = config,
+                context = context,
+                mountRootDir = resolveMountBaseDir(context)
+            ).getOrElse { err ->
+                val msg = err.message ?: "导入主题包失败"
+                ApplyThemeResult(
+                    packId = parsed.manifest.id,
+                    packName = parsed.manifest.name,
+                    appliedFields = 0,
+                    backupSnapshotCode = null,
+                    summary = msg,
+                    success = false,
+                    errorMessage = msg
+                )
+            }
+        } catch (t: Throwable) {
+            runCatching { tempFile.delete() }
+            val msg = t.message ?: "导入主题包失败"
+            ApplyThemeResult(
+                packId = "",
+                packName = rawDisplayName,
+                appliedFields = 0,
+                backupSnapshotCode = null,
+                summary = "主题包校验或导入失败：$msg",
+                success = false,
+                errorMessage = msg
+            )
+        }
+    }
+
+    fun importAndApplyScannedEntry(
+        context: Context,
+        entry: ScannedV1ThemeEntry,
+        config: DxConfig,
+        themesDir: File
+    ): ApplyThemeResult {
+        val directPath = entry.filePath
+        if (!directPath.isNullOrBlank()) {
+            val file = File(directPath)
+            if (file.isFile && file.canRead()) {
+                return importAndApplyThemeFile(
+                    file = file,
+                    config = config,
+                    context = context,
+                    mountRootDir = resolveMountBaseDir(context)
+                ).getOrElse { err ->
+                    val msg = err.message ?: "导入主题包失败"
+                    ApplyThemeResult(
+                        packId = "",
+                        packName = entry.displayName,
+                        appliedFields = 0,
+                        backupSnapshotCode = null,
+                        summary = "主题包导入失败：$msg",
+                        success = false,
+                        errorMessage = msg
+                    )
+                }
+            }
+        }
+        val uri = entry.contentUri
+        if (uri != null) {
+            return importAndApplyThemeUri(context, uri, config, themesDir)
+        }
+        val msg = "无法读取主题包文件：${entry.displayName}"
+        return ApplyThemeResult(
+            packId = "",
+            packName = entry.displayName,
+            appliedFields = 0,
+            backupSnapshotCode = null,
+            summary = msg,
+            success = false,
+            errorMessage = msg
+        )
+    }
+
+    private fun resolveUriDisplayName(context: Context, uri: Uri): String {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            uri.path?.let { p ->
+                val name = File(p).name.trim()
+                if (name.isNotEmpty()) return name
+            }
+        }
+        try {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val n = c.getString(idx)?.trim().orEmpty()
+                        if (n.isNotEmpty()) return n
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        val seg = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')?.trim().orEmpty()
+        return seg.ifBlank { "imported_theme.dxtheme" }
+    }
+
+    private fun autoDiscoverZipAssets(declared: ThemeAssets, entries: Set<String>): ThemeAssets {
+        val wallpaper = declared.wallpaperEntry ?: listOf(
+            "assets/wallpaper.jpg", "assets/wallpaper.jpeg", "assets/wallpaper.png", "assets/wallpaper.webp"
+        ).firstOrNull { it in entries }
+
+        val incomingBubble = declared.incomingBubble9Patch ?: listOf(
+            "assets/bubbles/from.9.png", "assets/bubbles/from.png"
+        ).firstOrNull { it in entries }
+
+        val outgoingBubble = declared.outgoingBubble9Patch ?: listOf(
+            "assets/bubbles/to.9.png", "assets/bubbles/to.png"
+        ).firstOrNull { it in entries }
+
+        val incomingBubbleDark = declared.incomingBubble9PatchDark ?: listOf(
+            "assets/bubbles/from_dark.9.png", "assets/bubbles/from_dark.png"
+        ).firstOrNull { it in entries }
+
+        val incomingBubbleLight = declared.incomingBubble9PatchLight ?: listOf(
+            "assets/bubbles/from_light.9.png", "assets/bubbles/from_light.png"
+        ).firstOrNull { it in entries }
+
+        val outgoingBubbleDark = declared.outgoingBubble9PatchDark ?: listOf(
+            "assets/bubbles/to_dark.9.png", "assets/bubbles/to_dark.png"
+        ).firstOrNull { it in entries }
+
+        val outgoingBubbleLight = declared.outgoingBubble9PatchLight ?: listOf(
+            "assets/bubbles/to_light.9.png", "assets/bubbles/to_light.png"
+        ).firstOrNull { it in entries }
+
+        val font = declared.fontEntry ?: entries.firstOrNull { p ->
+            p.startsWith("assets/fonts/") && (p.endsWith(".ttf", true) || p.endsWith(".otf", true))
+        }
+
+        val icons = LinkedHashMap<String, String>(declared.iconOverrides)
+
+        for (canonicalKey in DxHostBaseSdk.ALL_CANONICAL_ICON_KEYS) {
+            if (icons.containsKey(canonicalKey)) continue
+            val match = listOf(
+                "assets/icons/$canonicalKey.png",
+                "assets/icons/$canonicalKey.webp",
+                "assets/icons/$canonicalKey.svg"
+            ).firstOrNull { it in entries }
+            if (match != null) {
+                icons[canonicalKey] = match
+            }
+        }
+        for (p in entries) {
+            if (!p.startsWith("assets/icons/")) continue
+            val lower = p.lowercase()
+            if (!lower.endsWith(".png") && !lower.endsWith(".webp") && !lower.endsWith(".svg")) continue
+            val fileName = p.substringAfterLast('/')
+            val stem = fileName.substringBeforeLast('.').trim()
+            if (stem.matches(Regex("^[a-zA-Z0-9_\\-]{1,40}$")) && !icons.containsKey(stem)) {
+                icons[stem] = p
+            }
+        }
+
+        return ThemeAssets(
+            wallpaperEntry = wallpaper,
+            fontEntry = font,
+            outgoingBubble9Patch = outgoingBubble,
+            incomingBubble9Patch = incomingBubble,
+            incomingBubble9PatchDark = incomingBubbleDark,
+            incomingBubble9PatchLight = incomingBubbleLight,
+            outgoingBubble9PatchDark = outgoingBubbleDark,
+            outgoingBubble9PatchLight = outgoingBubbleLight,
+            iconOverrides = icons
+        )
+    }
+
+    private val TOKEN_KEYS = setOf(
+        "appearanceMode", "accentPreset", "customAccentRgbHex", "strokeLevel", "cardRadiusDp",
+        "cardOpacityPct", "avatarRadiusPct", "uiScalePct", "fontScalePct", "redPacketCardStyle",
+        "redPacketBgHex", "redPacketOpenedBgHex", "redPacketBorderHex", "redPacketWatermarkIconKey",
+        "defaultChatTextColorSelfHex", "defaultChatTextColorOtherHex", "appMsgCardStyle",
+        "patternStyle", "patternTint", "patternScalePct", "patternWeightPct", "patternOpacityPct",
+        "patternSaturationPct", "wallpaperBlurLevel", "veilPercent", "darkOverrides", "lightOverrides"
+    )
+    private val LAYOUT_KEYS = setOf(
+        "bannerStyle", "bannerDisplayMode", "bannerHeightPct", "bannerScalePct", "bannerCapsuleHeightDp",
+        "bannerCapsuleRadiusPct", "bannerCapsuleOpacityPct", "bannerCapsuleGapDp", "bannerCapsuleStrokeLevel",
+        "dockHeightDp", "dockWidthPct", "dockScalePct", "dockPlusButton", "leftHandedDock",
+        "chatCardMarginXPct", "chatCardGapYPct", "chatCardRadiusMode", "pinnedStar", "chatCapsuleChrome",
+        "chatCapsuleOpacityPct", "chatChromePeek", "momentsPhotoLayout", "momentsMaxTextLines",
+        "momentsCommentSymbol", "momentsCommentContainer", "momentsCommentRadiusDp"
+    )
+    private val MOTION_KEYS = setOf(
+        "chatTransitionStyle", "chatTransitionSpeedPct", "sendAnimStyle", "bubbleAnimSpeedPct",
+        "inputPopAnim", "inputDeleteParticles", "typingWave", "voiceWave", "headerMorph",
+        "openingAnimPreset", "bubbleCurve", "transitionCurve", "switchCurve"
+    )
+    private val INTERACTION_KEYS = setOf(
+        "doubleTapBubbleMode", "swipeQuoteEnabled", "momentsTapDetailEnabled",
+        "momentsCollapseSnapBack", "bannerWeatherAlert", "bannerCourseAlert"
+    )
+
+    private fun extractSectionFromFlatConfig(flat: JSONObject?, allowedKeys: Set<String>): JSONObject? {
+        if (flat == null) return null
+        val out = JSONObject()
+        val it = flat.keys()
+        while (it.hasNext()) {
+            val k = it.next()
+            if (k in allowedKeys) {
+                out.put(k, flat.get(k))
+            }
+        }
+        return if (out.length() > 0) out else null
+    }
+
+    private fun mergeIconMapIntoAssets(assetsObj: JSONObject?, iconMapObj: JSONObject?): JSONObject? {
+        if (iconMapObj == null || iconMapObj.length() == 0) return assetsObj
+        val merged = JSONObject()
+        if (assetsObj != null) {
+            val it = assetsObj.keys()
+            while (it.hasNext()) {
+                val k = it.next()
+                merged.put(k, assetsObj.get(k))
+            }
+        }
+        val existingIcons = merged.optJSONObject("iconOverrides")
+        val combinedIcons = mergeJsonObjects(iconMapObj, existingIcons) ?: iconMapObj
+        merged.put("iconOverrides", combinedIcons)
+        return merged
+    }
+
+    private fun parseSlotJsonMap(obj: JSONObject?): Map<DxUiSlotId, String> {
+        if (obj == null) return emptyMap()
+        val out = LinkedHashMap<DxUiSlotId, String>()
+        val keys = obj.keys()
+        var count = 0
+        while (keys.hasNext()) {
+            val k = keys.next().trim()
+            require(++count <= 32) { "槽位覆写规则超出上限 (32)" }
+            val slot = DxUiSlotId.fromNameOrNull(k)
+                ?: throw IllegalArgumentException("未知的 UI 槽位标识：$k")
+            out[slot] = obj.get(k).toString()
+        }
+        return out
     }
 
     internal fun validateSafeRelativePath(path: String) {
@@ -661,7 +1515,10 @@ object DxThemePackEngine {
         return CubicBezier(x1, y1, x2, y2)
     }
 
-    private fun parseManifest(o: JSONObject): ThemeManifest {
+    private fun parseManifest(
+        o: JSONObject,
+        currentCoreVersion: String = DxConstants.MODULE_VERSION
+    ): ThemeManifest {
         val id = o.optString("id", "").trim()
         require(ID_REGEX.matches(id)) { "主题 ID 不合法（仅允许 2-48 位小写字母、数字、下划线或连字符）：$id" }
         val name = o.optString("name", "").trim()
@@ -669,11 +1526,40 @@ object DxThemePackEngine {
         val author = o.optString("author", "Unknown").trim().take(48).ifBlank { "Unknown" }
         val version = o.optString("version", "1.0.0").trim()
         require(version.isNotEmpty() && version.length <= 32) { "主题版本号无效" }
-        val schema = o.optInt("engineSchema", CURRENT_ENGINE_SCHEMA)
+        val schema = o.optInt("engineSchema", 1)
         require(schema in 1..MAX_SUPPORTED_SCHEMA) {
             "不支持的主题包引擎协议版本 engineSchema=$schema（当前支持 1..$MAX_SUPPORTED_SCHEMA）"
         }
-        val minCore = o.optString("minDxCoreVersion", "1.0.0").trim().take(32)
+        val rawMinCore = o.optString("minDxCoreVersion", "").trim()
+            .ifBlank { o.optString("minCoreVersion", "1.0.0").trim() }
+            .ifBlank { "1.0.0" }
+            .take(32)
+        checkCoreVersionCompatibility(rawMinCore, currentCoreVersion).getOrThrow()
+
+        val rawTakeoverMode = o.optString("takeoverMode", "").trim().lowercase()
+        val takeoverMode = if (rawTakeoverMode.isEmpty()) {
+            DxHostBaseSdk.TAKEOVER_NONE
+        } else {
+            require(rawTakeoverMode in VALID_TAKEOVER_MODES) {
+                "不支持的接管模式 takeoverMode='$rawTakeoverMode'（允许：$VALID_TAKEOVER_MODES）"
+            }
+            rawTakeoverMode
+        }
+
+        val disabledSlotsArr = o.optJSONArray("disableBuiltinSlots")
+        val disabledSlots = LinkedHashSet<String>()
+        if (disabledSlotsArr != null) {
+            require(disabledSlotsArr.length() <= 32) { "disableBuiltinSlots 槽位数量超出上限 (32)" }
+            for (i in 0 until disabledSlotsArr.length()) {
+                val rawSlot = disabledSlotsArr.optString(i, "").trim()
+                val normSlot = DxHostBaseSdk.normalizeSlotKey(rawSlot)
+                require(normSlot in DxHostBaseSdk.CANONICAL_SLOT_KEYS) {
+                    "disableBuiltinSlots 包含未知槽位：$rawSlot（有效槽位：${DxHostBaseSdk.CANONICAL_SLOT_KEYS}）"
+                }
+                disabledSlots.add(normSlot)
+            }
+        }
+
         val desc = o.optString("description", "").trim().take(240)
         val previewHex = o.optString("previewAccentHex", "").trim().takeIf { it.isNotEmpty() }?.also {
             parseAndValidateColorHex(it)
@@ -692,10 +1578,12 @@ object DxThemePackEngine {
             author = author,
             version = version,
             description = desc,
-            minDxCoreVersion = minCore,
+            minDxCoreVersion = rawMinCore,
             engineSchema = schema,
             tags = tags,
-            previewAccentHex = previewHex
+            previewAccentHex = previewHex,
+            takeoverMode = takeoverMode,
+            disableBuiltinSlots = disabledSlots
         )
     }
 
@@ -706,6 +1594,15 @@ object DxThemePackEngine {
             parseAndValidateColorHex(it)
         }
         val redPacket = optEnum(o, "redPacketCardStyle", VALID_RED_PACKET_STYLES)
+        val redPacketBgHex = optColorHex(o, "redPacketBgHex")
+        val redPacketOpenedBgHex = optColorHex(o, "redPacketOpenedBgHex")
+        val redPacketBorderHex = optColorHex(o, "redPacketBorderHex")
+        val redPacketWatermarkKey = o.optString("redPacketWatermarkIconKey", "").trim().takeIf { it.isNotEmpty() }?.also {
+            require(it.matches(Regex("^[a-zA-Z0-9_\\-]{1,40}$"))) { "非法红包水印图标键：$it" }
+        }
+        val defaultChatSelfHex = optColorHex(o, "defaultChatTextColorSelfHex")
+        val defaultChatOtherHex = optColorHex(o, "defaultChatTextColorOtherHex")
+        val appMsgCardStyle = optEnum(o, "appMsgCardStyle", VALID_APP_MSG_CARD_STYLES)
         val pattern = optEnum(o, "patternStyle", VALID_PATTERNS)
         val patternTint = optEnum(o, "patternTint", VALID_PATTERN_TINTS)
 
@@ -720,6 +1617,13 @@ object DxThemePackEngine {
             uiScalePct = optIntInRange(o, "uiScalePct", 80..125),
             fontScalePct = optIntInRange(o, "fontScalePct", 80..130),
             redPacketCardStyle = redPacket,
+            redPacketBgHex = redPacketBgHex,
+            redPacketOpenedBgHex = redPacketOpenedBgHex,
+            redPacketBorderHex = redPacketBorderHex,
+            redPacketWatermarkIconKey = redPacketWatermarkKey,
+            defaultChatTextColorSelfHex = defaultChatSelfHex,
+            defaultChatTextColorOtherHex = defaultChatOtherHex,
+            appMsgCardStyle = appMsgCardStyle,
             patternStyle = pattern,
             patternTint = patternTint,
             patternScalePct = optIntInRange(o, "patternScalePct", 35..250),
@@ -731,6 +1635,14 @@ object DxThemePackEngine {
             darkOverrides = parseColorTokenMap(o.optJSONObject("darkOverrides")),
             lightOverrides = parseColorTokenMap(o.optJSONObject("lightOverrides"))
         )
+    }
+
+    private fun optColorHex(o: JSONObject, key: String): String? {
+        if (!o.has(key) || o.isNull(key)) return null
+        val v = o.optString(key, "").trim()
+        if (v.isEmpty()) return null
+        parseAndValidateColorHex(v)
+        return v
     }
 
     private fun parseLayout(o: JSONObject): ThemeLayout = ThemeLayout(
@@ -823,6 +1735,10 @@ object DxThemePackEngine {
             fontEntry = readAssetPath("font"),
             outgoingBubble9Patch = readAssetPath("outgoingBubble9Patch"),
             incomingBubble9Patch = readAssetPath("incomingBubble9Patch"),
+            incomingBubble9PatchDark = readAssetPath("incomingBubble9PatchDark"),
+            incomingBubble9PatchLight = readAssetPath("incomingBubble9PatchLight"),
+            outgoingBubble9PatchDark = readAssetPath("outgoingBubble9PatchDark"),
+            outgoingBubble9PatchLight = readAssetPath("outgoingBubble9PatchLight"),
             iconOverrides = icons
         )
     }
@@ -885,22 +1801,30 @@ object DxThemePackEngine {
         return merged
     }
 
-    fun applyThemePack(
-        pack: DxThemePack,
-        config: DxConfig,
-        context: Context? = null
-    ): ApplyThemeResult {
-        val existingBackup = loadBackupSnapshot(config, context)
-        val backupCode = if (existingBackup == null && config.getActiveThemePackId().isEmpty()) {
-            DxConfigShareCodec.exportCode(config).also {
-                saveBackupSnapshot(config, context, it)
+    internal fun parseHexOverridesToIntMap(hexMap: Map<String, String>): Map<String, Int> {
+        if (hexMap.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, Int>(hexMap.size)
+        for ((k, hex) in hexMap) {
+            runCatching { parseAndValidateColorHex(hex) }.onSuccess { argb ->
+                out[k.trim()] = argb
             }
-        } else {
-            existingBackup
         }
+        return out
+    }
 
+    private fun clearThemeProvidedTokens(config: DxConfig) {
+        config.setThemeDefaultChatTextColorSelf(0)
+        config.setThemeDefaultChatTextColorOther(0)
+        config.setRedPacketBgHex("")
+        config.setRedPacketOpenedBgHex("")
+        config.setRedPacketBorderHex("")
+        config.setRedPacketWatermarkIconKey("")
+        config.setAppMsgCardStyle(DxConfig.APP_MSG_CARD_NATIVE)
+    }
+
+    private fun applyPackFieldsToConfig(effectivePack: DxThemePack, config: DxConfig): Int {
         var count = 0
-        val t = pack.tokens
+        val t = effectivePack.tokens
         t.appearanceMode?.let { config.setGlobalBgMonetMode(it); count++ }
         t.accentPreset?.let { config.setDotLineAccent(it); count++ }
         t.customAccentRgbHex?.let { hex ->
@@ -915,6 +1839,25 @@ object DxThemePackEngine {
         t.uiScalePct?.let { config.setUiScalePct(it); count++ }
         t.fontScalePct?.let { config.setFontScalePct(it); count++ }
         t.redPacketCardStyle?.let { config.setRedPacketCardStyle(it); count++ }
+
+        config.setRedPacketBgHex(t.redPacketBgHex.orEmpty())
+        if (!t.redPacketBgHex.isNullOrBlank()) count++
+        config.setRedPacketOpenedBgHex(t.redPacketOpenedBgHex.orEmpty())
+        if (!t.redPacketOpenedBgHex.isNullOrBlank()) count++
+        config.setRedPacketBorderHex(t.redPacketBorderHex.orEmpty())
+        if (!t.redPacketBorderHex.isNullOrBlank()) count++
+        config.setRedPacketWatermarkIconKey(t.redPacketWatermarkIconKey.orEmpty())
+        if (!t.redPacketWatermarkIconKey.isNullOrBlank()) count++
+
+        val defaultSelf = t.defaultChatTextColorSelfHex?.let { parseAndValidateColorHex(it) } ?: 0
+        config.setThemeDefaultChatTextColorSelf(defaultSelf)
+        if (defaultSelf != 0) count++
+        val defaultOther = t.defaultChatTextColorOtherHex?.let { parseAndValidateColorHex(it) } ?: 0
+        config.setThemeDefaultChatTextColorOther(defaultOther)
+        if (defaultOther != 0) count++
+
+        t.appMsgCardStyle?.let { config.setAppMsgCardStyle(it); count++ }
+
         t.patternStyle?.let { config.setCanvasPatternStyle(it); count++ }
         t.patternTint?.let { config.setCanvasPatternTintPreset(it); count++ }
         t.patternScalePct?.let { config.setCanvasPatternScalePct(it); count++ }
@@ -924,7 +1867,7 @@ object DxThemePackEngine {
         t.wallpaperBlurLevel?.let { config.setWallpaperBlurLevel(it); count++ }
         t.veilPercent?.let { config.setGlobalBgVeilPercent(it); count++ }
 
-        val l = pack.layout
+        val l = effectivePack.layout
         l.bannerStyle?.let { config.setBannerStyle(it); count++ }
         l.bannerDisplayMode?.let { config.setBannerDisplayMode(it); count++ }
         l.bannerHeightPct?.let { config.setBannerHeightPct(it); count++ }
@@ -952,7 +1895,7 @@ object DxThemePackEngine {
         l.momentsCommentContainer?.let { config.setMomentsCommentContainerStyle(it); count++ }
         l.momentsCommentRadiusDp?.let { config.setMomentsCommentRadiusDp(it); count++ }
 
-        val m = pack.motion
+        val m = effectivePack.motion
         m.chatTransitionStyle?.let { config.setChatTransitionStyle(it); count++ }
         m.chatTransitionSpeedPct?.let { config.setChatTransitionSpeedPct(it); count++ }
         m.sendAnimStyle?.let { config.setSendAnimStyle(it); count++ }
@@ -964,7 +1907,7 @@ object DxThemePackEngine {
         m.headerMorph?.let { config.setHeaderMorphEnabled(it); count++ }
         m.openingAnimPreset?.let { config.setOpeningAnimPreset(it); count++ }
 
-        val inter = pack.interactions
+        val inter = effectivePack.interactions
         inter.doubleTapBubbleMode?.let { config.setDoubleTapBubbleMode(it); count++ }
         inter.swipeQuoteEnabled?.let { config.setSwipeQuoteEnabled(it); count++ }
         inter.momentsTapDetailEnabled?.let { config.setMomentsTapDetailEnabled(it); count++ }
@@ -972,16 +1915,398 @@ object DxThemePackEngine {
         inter.bannerWeatherAlert?.let { config.setBannerWeatherAlertEnabled(it); count++ }
         inter.bannerCourseAlert?.let { config.setBannerCourseAlertEnabled(it); count++ }
 
-        config.setActiveThemePackId(pack.manifest.id)
-        config.setActiveThemePackPath(pack.sourcePath)
-        activeThemePack = pack
+        return count
+    }
 
+    fun applyThemePack(
+        pack: DxThemePack,
+        config: DxConfig,
+        context: Context? = null,
+        mountBaseDir: File? = null,
+        currentCoreVersion: String = DxConstants.MODULE_VERSION
+    ): ApplyThemeResult {
+        if (DxHostBaseSdk.isV2ModulePackActive()) {
+            val activeV2 = DxHostBaseSdk.getActiveV2Summary()
+            val label = activeV2?.let { "「${it.packName}」(${it.takeoverMode})" } ?: "V2 模块主题包"
+            val msg = "当前正由 $label 接管（V2 优先级高于微信内 V1 主题），请先在模块管理器卸载 V2 包后再切换。"
+            return ApplyThemeResult(
+                packId = pack.manifest.id,
+                packName = pack.manifest.name,
+                appliedFields = 0,
+                backupSnapshotCode = null,
+                summary = msg,
+                success = false,
+                errorMessage = msg
+            )
+        }
+
+        val compat = checkCoreVersionCompatibility(pack.manifest.minDxCoreVersion, currentCoreVersion)
+        if (compat.isFailure) {
+            val errMsg = compat.exceptionOrNull()?.message
+                ?: "主题包需要 DX 核心版本 >= ${pack.manifest.minDxCoreVersion}（当前 $currentCoreVersion）"
+            return ApplyThemeResult(
+                packId = pack.manifest.id,
+                packName = pack.manifest.name,
+                appliedFields = 0,
+                backupSnapshotCode = null,
+                summary = errMsg,
+                success = false,
+                errorMessage = errMsg
+            )
+        }
+
+        val existingBackup = loadBackupSnapshot(config, context)
+        val backupCode = if (existingBackup == null && config.getActiveThemePackId().isEmpty()) {
+            DxConfigShareCodec.exportCode(config).also {
+                saveBackupSnapshot(config, context, it)
+            }
+        } else {
+            existingBackup
+        }
+
+        var effectivePack = pack
+        var mountedAssets: DxMountedThemeAssets? = pack.mountedAssets
+        if (mountedAssets == null && pack.sourcePath.isNotBlank()) {
+            val srcFile = File(pack.sourcePath)
+            if (srcFile.isFile && srcFile.canRead() && isZipFile(srcFile)) {
+                val targetMountRoot = mountBaseDir ?: resolveMountBaseDir(context)
+                if (targetMountRoot != null) {
+                    val extracted = extractZipThemePack(
+                        zipBytes = srcFile.readBytes(),
+                        mountRootDir = targetMountRoot,
+                        sourcePath = pack.sourcePath,
+                        currentCoreVersion = currentCoreVersion
+                    )
+                    if (extracted.isSuccess) {
+                        val (extPack, assets) = extracted.getOrThrow()
+                        effectivePack = extPack
+                        mountedAssets = assets
+                    }
+                }
+            }
+        }
+
+        var count = applyPackFieldsToConfig(effectivePack, config)
+
+        val darkIntOverrides = parseHexOverridesToIntMap(effectivePack.tokens.darkOverrides)
+        val lightIntOverrides = parseHexOverridesToIntMap(effectivePack.tokens.lightOverrides)
+        DxHostBaseSdk.setSemanticColorOverrides(darkIntOverrides, lightIntOverrides)
+        if (darkIntOverrides.isNotEmpty() || lightIntOverrides.isNotEmpty()) {
+            count += darkIntOverrides.size + lightIntOverrides.size
+        }
+
+        if (mountedAssets != null && mountedAssets.mountedAssetCount() > 0) {
+            mountedAssets.wallpaperPath?.let { wp ->
+                config.setCustomWallpaperPath(wp)
+                count++
+            }
+            DxHostBaseSdk.mountThemeAssets(mountedAssets, context = context)
+            mountBubblesAndFontIfAndroid(mountedAssets, config, context)
+        } else {
+            DxHostBaseSdk.unmountThemeAssets()
+        }
+
+        config.setActiveThemePackId(effectivePack.manifest.id)
+        config.setActiveThemePackPath(effectivePack.sourcePath)
+        activeThemePack = effectivePack
+
+        val assetSuffix = mountedAssets?.mountedAssetCount()?.takeIf { it > 0 }?.let { " · 挂载 $it 项资源" } ?: ""
         return ApplyThemeResult(
-            packId = pack.manifest.id,
-            packName = pack.manifest.name,
+            packId = effectivePack.manifest.id,
+            packName = effectivePack.manifest.name,
             appliedFields = count,
             backupSnapshotCode = backupCode,
-            summary = "已应用主题「${pack.manifest.name}」（生效 $count 项视觉与交互配置）"
+            summary = "已应用主题「${effectivePack.manifest.name}」（生效 $count 项配置$assetSuffix）",
+            success = true,
+            mountedAssets = mountedAssets
+        )
+    }
+
+    fun mountExternalV2Zip(
+        context: Context,
+        config: DxConfig,
+        zipFile: File,
+        sourceLabel: String = "module_v2"
+    ): V2MountResult = mountExternalV2ZipInternal(
+        context = context,
+        config = config,
+        zipFile = zipFile,
+        sourceLabel = sourceLabel,
+        mountBaseDirOverride = null
+    )
+
+    internal fun mountExternalV2ZipInternal(
+        context: Context?,
+        config: DxConfig,
+        zipFile: File,
+        sourceLabel: String = "module_v2",
+        mountBaseDirOverride: File? = null,
+        currentCoreVersion: String = DxConstants.MODULE_VERSION
+    ): V2MountResult {
+        return try {
+            if (!zipFile.isFile || !zipFile.canRead()) {
+                return V2MountResult(ok = false, message = "V2 主题包文件不存在或不可读：${zipFile.name}")
+            }
+            val fileLen = zipFile.length()
+            if (fileLen !in 22L..MAX_ZIP_TOTAL_BYTES.toLong()) {
+                return V2MountResult(ok = false, message = "V2 主题包体积异常（$fileLen 字节）")
+            }
+            if (!isZipFile(zipFile)) {
+                return V2MountResult(ok = false, message = "V2 主题包必须为标准 ZIP 压缩包格式")
+            }
+
+            val zipBytes = zipFile.readBytes()
+            val shaPrefix = computeSha256Prefix(zipBytes, 12)
+            val baseDir = mountBaseDirOverride ?: resolveV2ActiveBaseDir(context)
+                ?: return V2MountResult(ok = false, message = "无法解析 V2 挂载目录")
+            val targetRoot = File(baseDir, shaPrefix)
+
+            val extracted = extractZipThemePack(
+                zipBytes = zipBytes,
+                mountRootDir = targetRoot,
+                sourcePath = zipFile.absolutePath,
+                currentCoreVersion = currentCoreVersion
+            )
+            if (extracted.isFailure) {
+                val err = extracted.exceptionOrNull()?.message ?: "V2 主题包解析或校验失败"
+                return V2MountResult(ok = false, message = err)
+            }
+
+            val (pack, mounted) = extracted.getOrThrow()
+            val effectiveTakeoverMode = if (pack.manifest.takeoverMode == DxHostBaseSdk.TAKEOVER_NONE) {
+                DxHostBaseSdk.TAKEOVER_SKIN
+            } else {
+                pack.manifest.takeoverMode
+            }
+
+            saveV2BackupSnapshotIfAbsent(config, context)
+
+            applyPackFieldsToConfig(pack, config)
+
+            val darkIntOverrides = parseHexOverridesToIntMap(pack.tokens.darkOverrides)
+            val lightIntOverrides = parseHexOverridesToIntMap(pack.tokens.lightOverrides)
+
+            if (mounted.mountedAssetCount() > 0) {
+                mounted.wallpaperPath?.let { wp ->
+                    config.setCustomWallpaperPath(wp)
+                }
+                DxHostBaseSdk.mountThemeAssets(mounted, context = context)
+                mountBubblesAndFontIfAndroid(mounted, config, context)
+            } else {
+                DxHostBaseSdk.unmountThemeAssets()
+            }
+
+            DxHostBaseSdk.setActiveV2Takeover(
+                packId = pack.manifest.id,
+                packName = pack.manifest.name,
+                packVersion = pack.manifest.version,
+                takeoverMode = effectiveTakeoverMode,
+                disabledSlots = pack.manifest.disableBuiltinSlots,
+                darkOverrides = darkIntOverrides,
+                lightOverrides = lightIntOverrides,
+                sourceLabel = sourceLabel
+            )
+
+            config.setActiveThemePackId(pack.manifest.id)
+            config.setActiveThemePackPath(zipFile.absolutePath)
+            activeThemePack = pack
+
+            runCatching {
+                baseDir.listFiles()?.forEach { child ->
+                    if (child.isDirectory && child.name != shaPrefix) {
+                        child.deleteRecursively()
+                    }
+                }
+            }
+
+            V2MountResult(
+                ok = true,
+                packId = pack.manifest.id,
+                packName = pack.manifest.name,
+                packVersion = pack.manifest.version,
+                takeoverMode = effectiveTakeoverMode,
+                message = "已挂载 V2 主题包「${pack.manifest.name}」v${pack.manifest.version}（模式：$effectiveTakeoverMode · 资源 ${mounted.mountedAssetCount()} 项）"
+            )
+        } catch (t: Throwable) {
+            V2MountResult(
+                ok = false,
+                message = "挂载 V2 主题包失败：${t.message ?: t.javaClass.simpleName}"
+            )
+        }
+    }
+
+    fun clearExternalV2Mount(context: Context, config: DxConfig) {
+        clearExternalV2MountInternal(context, config)
+    }
+
+    internal fun clearExternalV2MountInternal(context: Context?, config: DxConfig) {
+        val prevMounted = DxHostBaseSdk.getMountedThemeAssets()
+        DxHostBaseSdk.clearActiveV2Takeover()
+        DxHostBaseSdk.unmountThemeAssets()
+        clearThemeProvidedTokens(config)
+
+        val backup = loadV2BackupSnapshot(config, context)
+        if (backup != null) {
+            val res = DxConfigShareCodec.importCode(backup.configCode, config)
+            if (res.isSuccess) {
+                config.setCustomWallpaperPath(backup.wallpaperPath)
+                config.setAppFontStyle(backup.fontStyle)
+                runCatching { DxFontManager.onFontSettingChanged(backup.fontStyle) }
+                clearV2BackupSnapshot(config, context)
+            }
+        } else {
+            val curWp = config.getCustomWallpaperPath()
+            if (curWp.isNotBlank() && prevMounted != null && isPathInsideMount(curWp, prevMounted)) {
+                config.setCustomWallpaperPath("")
+            }
+            config.setActiveThemePackId("")
+            config.setActiveThemePackPath("")
+        }
+
+        activeThemePack = null
+        if (context != null) {
+            runCatching {
+                val baseDir = FeatureState.resolveBaseDir(context)
+                BubbleThemeFeature.reloadBubblePack(dataDir = baseDir)
+            }
+            runCatching {
+                ChatVisualEffectsEngine.refreshChatTextColors()
+                BubbleThemeFeature.refreshRedPacketCardStyle(config.isRedPacketTransparentEnabled())
+            }
+        }
+    }
+
+    private fun computeSha256Prefix(bytes: ByteArray, chars: Int): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val sb = StringBuilder(chars)
+        for (b in digest) {
+            sb.append(String.format("%02x", b))
+            if (sb.length >= chars) break
+        }
+        return sb.substring(0, chars.coerceAtMost(sb.length))
+    }
+
+    private fun resolveV2ActiveBaseDir(context: Context?): File? {
+        if (context == null) return null
+        return try {
+            File(FeatureState.resolveBaseDir(context), "v2_active").apply { mkdirs() }
+        } catch (_: Throwable) {
+            try { File(context.filesDir, "dx_v2_active").apply { mkdirs() } } catch (_: Throwable) { null }
+        }
+    }
+
+    private fun isPathInsideMount(path: String, mounted: DxMountedThemeAssets): Boolean {
+        val curCanon = runCatching { File(path).canonicalPath }.getOrDefault(path)
+        val rootCanon = runCatching { File(mounted.rootDir).canonicalPath }.getOrDefault(mounted.rootDir)
+        val wpCanon = mounted.wallpaperPath?.let { runCatching { File(it).canonicalPath }.getOrDefault(it) }
+        return path == mounted.wallpaperPath || curCanon == wpCanon ||
+            path.startsWith(mounted.rootDir) || curCanon.startsWith(rootCanon)
+    }
+
+    private fun saveV2BackupSnapshotIfAbsent(config: DxConfig, context: Context?) {
+        if (loadV2BackupSnapshot(config, context) != null) return
+        val backup = V2MemoryBackup(
+            configCode = DxConfigShareCodec.exportCode(config),
+            wallpaperPath = config.getCustomWallpaperPath(),
+            fontStyle = config.getAppFontStyle()
+        )
+        memoryV2Backups[config] = backup
+        if (context != null) {
+            try {
+                context.getSharedPreferences(PREFS_STATE_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(PREF_KEY_V2_BACKUP_CODE, backup.configCode)
+                    .putString(PREF_KEY_V2_BACKUP_WALLPAPER, backup.wallpaperPath)
+                    .putString(PREF_KEY_V2_BACKUP_FONT, backup.fontStyle)
+                    .apply()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun loadV2BackupSnapshot(config: DxConfig, context: Context?): V2MemoryBackup? {
+        memoryV2Backups[config]?.let { return it }
+        if (context != null) {
+            try {
+                val prefs = context.getSharedPreferences(PREFS_STATE_NAME, Context.MODE_PRIVATE)
+                val code = prefs.getString(PREF_KEY_V2_BACKUP_CODE, null)
+                if (!code.isNullOrBlank()) {
+                    return V2MemoryBackup(
+                        configCode = code,
+                        wallpaperPath = prefs.getString(PREF_KEY_V2_BACKUP_WALLPAPER, "") ?: "",
+                        fontStyle = prefs.getString(PREF_KEY_V2_BACKUP_FONT, DxConfig.FONT_DEFAULT) ?: DxConfig.FONT_DEFAULT
+                    )
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return null
+    }
+
+    private fun clearV2BackupSnapshot(config: DxConfig, context: Context?) {
+        memoryV2Backups.remove(config)
+        if (context != null) {
+            try {
+                context.getSharedPreferences(PREFS_STATE_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .remove(PREF_KEY_V2_BACKUP_CODE)
+                    .remove(PREF_KEY_V2_BACKUP_WALLPAPER)
+                    .remove(PREF_KEY_V2_BACKUP_FONT)
+                    .apply()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun restorePreviousConfig(
+        config: DxConfig,
+        context: Context? = null
+    ): RestoreThemeResult {
+        val backup = loadBackupSnapshot(config, context)
+        if (backup.isNullOrBlank()) {
+            return RestoreThemeResult(
+                restoredFromSnapshot = false,
+                summary = "未找到切换主题前的配置备份",
+                success = false,
+                errorMessage = "未找到备份快照"
+            )
+        }
+
+        val res = DxConfigShareCodec.importCode(backup, config)
+        if (res.isFailure) {
+            val errMsg = res.exceptionOrNull()?.message ?: "配置码解析失败"
+            return RestoreThemeResult(
+                restoredFromSnapshot = false,
+                summary = "恢复切换前配置失败（已保留原备份）：$errMsg",
+                success = false,
+                errorMessage = errMsg
+            )
+        }
+
+        val prevMounted = DxHostBaseSdk.getMountedThemeAssets()
+        val curWp = config.getCustomWallpaperPath()
+        if (curWp.isNotBlank() && prevMounted != null) {
+            val curCanon = runCatching { File(curWp).canonicalPath }.getOrDefault(curWp)
+            val rootCanon = runCatching { File(prevMounted.rootDir).canonicalPath }.getOrDefault(prevMounted.rootDir)
+            val wpCanon = prevMounted.wallpaperPath?.let { runCatching { File(it).canonicalPath }.getOrDefault(it) }
+            if (curWp == prevMounted.wallpaperPath || curCanon == wpCanon ||
+                curWp.startsWith(prevMounted.rootDir) || curCanon.startsWith(rootCanon)
+            ) {
+                config.setCustomWallpaperPath("")
+            }
+        }
+        clearBackupSnapshot(config, context)
+        clearThemeProvidedTokens(config)
+        DxHostBaseSdk.clearSemanticColorOverrides()
+        DxHostBaseSdk.unmountThemeAssets()
+        activeThemePack = null
+        config.setActiveThemePackId("")
+        config.setActiveThemePackPath("")
+
+        return RestoreThemeResult(
+            restoredFromSnapshot = true,
+            summary = "已恢复至切换主题前的默认 Dot-Line 配置",
+            success = true
         )
     }
 
@@ -990,33 +2315,408 @@ object DxThemePackEngine {
         context: Context? = null
     ): RestoreThemeResult {
         val backup = loadBackupSnapshot(config, context)
-        clearBackupSnapshot(config, context)
-        activeThemePack = null
-
         if (!backup.isNullOrBlank()) {
-            val res = DxConfigShareCodec.importCode(backup, config)
-            config.setActiveThemePackId("")
-            config.setActiveThemePackPath("")
-            if (res.isSuccess) {
-                return RestoreThemeResult(
-                    restoredFromSnapshot = true,
-                    summary = "已恢复至切换主题前的默认 Dot-Line 配置"
-                )
-            }
+            return restorePreviousConfig(config, context)
         }
 
+        val prevMounted = DxHostBaseSdk.getMountedThemeAssets()
+        val curWp = config.getCustomWallpaperPath()
+        if (curWp.isNotBlank() && prevMounted != null) {
+            val curCanon = runCatching { File(curWp).canonicalPath }.getOrDefault(curWp)
+            val rootCanon = runCatching { File(prevMounted.rootDir).canonicalPath }.getOrDefault(prevMounted.rootDir)
+            val wpCanon = prevMounted.wallpaperPath?.let { runCatching { File(it).canonicalPath }.getOrDefault(it) }
+            if (curWp == prevMounted.wallpaperPath || curCanon == wpCanon ||
+                curWp.startsWith(prevMounted.rootDir) || curCanon.startsWith(rootCanon)
+            ) {
+                config.setCustomWallpaperPath("")
+            }
+        }
+        clearThemeProvidedTokens(config)
+        DxHostBaseSdk.clearSemanticColorOverrides()
+        DxHostBaseSdk.unmountThemeAssets()
+        activeThemePack = null
         val defaultPack = findBuiltInPack(BUILTIN_DEFAULT_ID)!!
         applyBuiltInBaselineWithoutSnapshot(defaultPack, config)
         config.setActiveThemePackId("")
         config.setActiveThemePackPath("")
         return RestoreThemeResult(
             restoredFromSnapshot = false,
-            summary = "已恢复内置默认 Dot-Line 主题"
+            summary = "已恢复内置默认 Dot-Line 主题",
+            success = true
         )
     }
 
     fun hasRollbackSnapshot(config: DxConfig, context: Context? = null): Boolean =
         !loadBackupSnapshot(config, context).isNullOrBlank()
+
+    fun getActiveExtensionSummary(context: Context): String {
+        val cfg = try { DxConfig.fromContext(context) } catch (_: Throwable) { null }
+        val activePack = activeThemePack
+        val activeId = activePack?.manifest?.id
+            ?: cfg?.getActiveThemePackId()?.ifBlank { BUILTIN_DEFAULT_ID }
+            ?: BUILTIN_DEFAULT_ID
+        val resolvedPack = activePack ?: findBuiltInPack(activeId)
+        val packLabel = if (resolvedPack != null) {
+            "${resolvedPack.manifest.name} v${resolvedPack.manifest.version}"
+        } else {
+            activeId
+        }
+        val mountedCount = DxHostBaseSdk.getMountedThemeAssets()?.mountedAssetCount() ?: 0
+        val sdkSummary = DxHostBaseSdk.getStatusSummary()
+        return "主题：$packLabel（已挂载资源 $mountedCount 项） | $sdkSummary"
+    }
+
+    fun exportCurrentConfigAsThemeZipBytes(
+        config: DxConfig,
+        id: String,
+        name: String,
+        author: String = "DX User",
+        version: String = "1.0.0",
+        description: String = "",
+        context: Context? = null,
+        bubblesDir: File? = null,
+        fontsDir: File? = null
+    ): ByteArray {
+        val baseJson = exportCurrentConfigAsThemeJson(
+            config = config,
+            id = id,
+            name = name,
+            author = author,
+            version = version,
+            description = description
+        )
+        val root = JSONObject(baseJson)
+        val assetsObj = JSONObject()
+        val entries = LinkedHashMap<String, ByteArray>()
+
+        val wpPath = config.getCustomWallpaperPath()
+        if (wpPath.isNotBlank()) {
+            val wpFile = File(wpPath)
+            if (wpFile.isFile && wpFile.canRead() && wpFile.length() in 1L..MAX_ZIP_ENTRY_BYTES.toLong()) {
+                val ext = wpFile.extension.lowercase().takeIf { it in setOf("jpg", "jpeg", "png", "webp") }
+                if (ext != null) {
+                    val entryPath = "assets/wallpaper.$ext"
+                    entries[entryPath] = wpFile.readBytes()
+                    assetsObj.put("wallpaper", entryPath)
+                }
+            }
+        }
+
+        val effectiveBubblesDir = bubblesDir ?: context?.let { ctx ->
+            runCatching { BubbleThemeFeature.bubblesDir(FeatureState.resolveBaseDir(ctx)) }.getOrNull()
+        }
+        if (effectiveBubblesDir != null && effectiveBubblesDir.isDirectory) {
+            val fromFile = listOf("from.9.png", "from.png").map { File(effectiveBubblesDir, it) }
+                .firstOrNull { it.isFile && it.length() in 32L..MAX_ZIP_ENTRY_BYTES.toLong() }
+            if (fromFile != null) {
+                val targetName = if (fromFile.name.endsWith(".9.png", true)) "from.9.png" else "from.png"
+                val entryPath = "assets/bubbles/$targetName"
+                entries[entryPath] = fromFile.readBytes()
+                assetsObj.put("incomingBubble9Patch", entryPath)
+            }
+            val toFile = listOf("to.9.png", "to.png").map { File(effectiveBubblesDir, it) }
+                .firstOrNull { it.isFile && it.length() in 32L..MAX_ZIP_ENTRY_BYTES.toLong() }
+            if (toFile != null) {
+                val targetName = if (toFile.name.endsWith(".9.png", true)) "to.9.png" else "to.png"
+                val entryPath = "assets/bubbles/$targetName"
+                entries[entryPath] = toFile.readBytes()
+                assetsObj.put("outgoingBubble9Patch", entryPath)
+            }
+        }
+
+        val fontStyle = config.getAppFontStyle()
+        if (fontStyle.startsWith(DxConfig.FONT_CUSTOM_PREFIX)) {
+            val fn = fontStyle.removePrefix(DxConfig.FONT_CUSTOM_PREFIX)
+            val ext = fn.substringAfterLast('.', "").lowercase()
+            if (ext == "ttf" || ext == "otf") {
+                val effectiveFontsDir = fontsDir ?: context?.let { File(it.filesDir, "dx_fonts/custom") }
+                val fontFile = effectiveFontsDir?.let { File(it, fn) }
+                if (fontFile != null && fontFile.isFile && fontFile.length() in 1L..MAX_ZIP_ENTRY_BYTES.toLong()) {
+                    val safeName = fn.replace(Regex("[^a-zA-Z0-9_\\-.]"), "_")
+                    val entryPath = "assets/fonts/$safeName"
+                    entries[entryPath] = fontFile.readBytes()
+                    assetsObj.put("font", entryPath)
+                }
+            }
+        }
+
+        val mountedIcons = DxHostBaseSdk.getMountedThemeAssets()?.iconFiles.orEmpty()
+        if (mountedIcons.isNotEmpty()) {
+            val iconMap = JSONObject()
+            for ((key, absPath) in mountedIcons) {
+                val iconFile = File(absPath)
+                val ext = iconFile.extension.lowercase()
+                if (iconFile.isFile && ext in setOf("png", "webp", "svg") &&
+                    iconFile.length() in 1L..MAX_ZIP_ENTRY_BYTES.toLong()
+                ) {
+                    val entryPath = "assets/icons/$key.$ext"
+                    entries[entryPath] = iconFile.readBytes()
+                    iconMap.put(key, entryPath)
+                }
+            }
+            if (iconMap.length() > 0) {
+                assetsObj.put("iconOverrides", iconMap)
+            }
+        }
+
+        if (assetsObj.length() > 0) {
+            root.put("assets", assetsObj)
+        }
+
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            zos.putNextEntry(ZipEntry("manifest.json"))
+            zos.write(root.toString(2).toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+            for ((path, bytes) in entries) {
+                zos.putNextEntry(ZipEntry(path))
+                zos.write(bytes)
+                zos.closeEntry()
+            }
+        }
+        return baos.toByteArray()
+    }
+
+    fun writeThemeBytesToV1DownloadDir(
+        context: Context?,
+        fileName: String,
+        bytes: ByteArray,
+        mimeType: String = "application/zip"
+    ): String? {
+        val safeName = fileName.substringAfterLast('/').substringAfterLast('\\').trim()
+        if (safeName.isEmpty()) return null
+
+        try {
+            val v1Dir = ensureV1DownloadThemesDir()
+            if (v1Dir.isDirectory && v1Dir.canWrite()) {
+                val outFile = File(v1Dir, safeName)
+                FileOutputStream(outFile).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
+                if (outFile.isFile && outFile.length() == bytes.size.toLong()) {
+                    return "$V1_THEMES_DISPLAY_PATH/$safeName"
+                }
+            }
+        } catch (_: Throwable) {
+        }
+
+        if (context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = try { context.contentResolver } catch (_: Throwable) { null } ?: return null
+            val relPath = "Download/DX_1/"
+            val collections = listOf(
+                MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                MediaStore.Files.getContentUri("external")
+            )
+            for (collection in collections) {
+                var insertedUri: Uri? = null
+                try {
+                    try {
+                        resolver.delete(
+                            collection,
+                            "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND (${MediaStore.MediaColumns.RELATIVE_PATH} = ? OR ${MediaStore.MediaColumns.RELATIVE_PATH} = ?)",
+                            arrayOf(safeName, relPath, "Download/DX_1")
+                        )
+                    } catch (_: Throwable) {
+                    }
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                        put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    }
+                    insertedUri = resolver.insert(collection, values) ?: continue
+                    resolver.openOutputStream(insertedUri, "w")?.use { out ->
+                        out.write(bytes)
+                        out.flush()
+                    } ?: throw IllegalStateException("openOutputStream returned null")
+                    try {
+                        val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                        resolver.update(insertedUri, done, null, null)
+                    } catch (_: Throwable) {
+                    }
+                    return "$V1_THEMES_DISPLAY_PATH/$safeName"
+                } catch (_: Throwable) {
+                    if (insertedUri != null) {
+                        try { resolver.delete(insertedUri, null, null) } catch (_: Throwable) {}
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    fun exportCurrentThemePack(
+        config: DxConfig,
+        id: String,
+        name: String,
+        themesDir: File,
+        author: String = "DX User",
+        version: String = "1.0.0",
+        description: String = "",
+        context: Context? = null,
+        bubblesDir: File? = null,
+        fontsDir: File? = null
+    ): Result<ExportedThemePackResult> = runCatching {
+        val safeId = id.trim()
+        val jsonManifest = exportCurrentConfigAsThemeJson(
+            config = config,
+            id = safeId,
+            name = name,
+            author = author,
+            version = version,
+            description = description
+        )
+        val zipBytes = exportCurrentConfigAsThemeZipBytes(
+            config = config,
+            id = safeId,
+            name = name,
+            author = author,
+            version = version,
+            description = description,
+            context = context,
+            bubblesDir = bubblesDir,
+            fontsDir = fontsDir
+        )
+        val fileName = "$safeId.dxtheme"
+        val effectiveThemesDir = try {
+            if (!themesDir.exists()) themesDir.mkdirs()
+            themesDir
+        } catch (_: Throwable) {
+            context?.let { File(it.filesDir, "dx/themes").apply { mkdirs() } } ?: themesDir
+        }
+        val localFile = File(effectiveThemesDir, fileName)
+        runCatching {
+            localFile.parentFile?.mkdirs()
+            localFile.writeBytes(zipBytes)
+        }
+        val v1DisplayPath = writeThemeBytesToV1DownloadDir(
+            context = context,
+            fileName = fileName,
+            bytes = zipBytes,
+            mimeType = "application/zip"
+        )
+        ExportedThemePackResult(
+            localFile = localFile,
+            v1DownloadDisplayPath = v1DisplayPath,
+            jsonManifest = jsonManifest
+        )
+    }
+
+    fun exportCurrentConfigAsThemeZipFile(
+        config: DxConfig,
+        outFile: File,
+        id: String,
+        name: String,
+        author: String = "DX User",
+        version: String = "1.0.0",
+        description: String = "",
+        context: Context? = null,
+        bubblesDir: File? = null,
+        fontsDir: File? = null
+    ): Result<File> = runCatching {
+        val bytes = exportCurrentConfigAsThemeZipBytes(
+            config = config,
+            id = id,
+            name = name,
+            author = author,
+            version = version,
+            description = description,
+            context = context,
+            bubblesDir = bubblesDir,
+            fontsDir = fontsDir
+        )
+        outFile.parentFile?.mkdirs()
+        outFile.writeBytes(bytes)
+        if (context != null) {
+            val outParentCanon = runCatching { outFile.parentFile?.canonicalPath }.getOrNull()
+            val v1Canon = runCatching { File(V1_THEMES_DOWNLOAD_DIR).canonicalPath }.getOrDefault(V1_THEMES_DOWNLOAD_DIR)
+            if (outParentCanon != v1Canon) {
+                writeThemeBytesToV1DownloadDir(
+                    context = context,
+                    fileName = outFile.name,
+                    bytes = bytes,
+                    mimeType = "application/zip"
+                )
+            }
+        }
+        outFile
+    }
+
+    private fun isZipFile(file: File): Boolean = try {
+        val magic = ByteArray(2)
+        val n = file.inputStream().use { it.read(magic) }
+        n >= 2 && magic[0] == 0x50.toByte() && magic[1] == 0x4B.toByte()
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun resolveMountBaseDir(context: Context?): File? {
+        if (context == null) return null
+        return try {
+            File(FeatureState.resolveBaseDir(context), "themes_mounted").apply { mkdirs() }
+        } catch (_: Throwable) {
+            try { File(context.filesDir, "dx_themes_mounted").apply { mkdirs() } } catch (_: Throwable) { null }
+        }
+    }
+
+    private fun mountBubblesAndFontIfAndroid(
+        mounted: DxMountedThemeAssets,
+        config: DxConfig,
+        context: Context?
+    ) {
+        if (context == null) return
+
+        val hasAnyBubble = mounted.bubbleFromPath != null ||
+            mounted.bubbleToPath != null ||
+            mounted.hasDualAppearanceBubbles()
+        if (hasAnyBubble) {
+            runCatching {
+                val baseDir = FeatureState.resolveBaseDir(context)
+                val bDir = BubbleThemeFeature.bubblesDir(baseDir)
+                if (bDir != null) {
+                    if (!bDir.exists()) bDir.mkdirs()
+                    mounted.bubbleFromPath?.let { p ->
+                        val src = File(p)
+                        val dstName = if (src.name.endsWith(".9.png", true)) "from.9.png" else "from.png"
+                        if (src.isFile) src.copyTo(File(bDir, dstName), overwrite = true)
+                    }
+                    mounted.bubbleToPath?.let { p ->
+                        val src = File(p)
+                        val dstName = if (src.name.endsWith(".9.png", true)) "to.9.png" else "to.png"
+                        if (src.isFile) src.copyTo(File(bDir, dstName), overwrite = true)
+                    }
+                    BubbleThemeFeature.reloadBubblePack(dataDir = baseDir)
+                }
+            }
+        }
+
+        runCatching {
+            ChatVisualEffectsEngine.refreshChatTextColors()
+            BubbleThemeFeature.refreshRedPacketCardStyle(config.isRedPacketTransparentEnabled())
+        }
+
+        mounted.fontPath?.let { fp ->
+            runCatching {
+                val src = File(fp)
+                if (src.isFile && src.length() > 1024L) {
+                    val customDir = File(context.filesDir, "dx_fonts/custom").apply { mkdirs() }
+                    val dstName = "${mounted.packId}_${src.name}"
+                    val dst = File(customDir, dstName)
+                    src.copyTo(dst, overwrite = true)
+                    val styleId = DxConfig.FONT_CUSTOM_PREFIX + dstName
+                    config.setAppFontStyle(styleId)
+                    DxFontManager.onFontSettingChanged(styleId)
+                }
+            }
+        }
+    }
+
+    internal fun injectBackupSnapshotForTesting(config: DxConfig, code: String) {
+        memorySnapshots[config] = code
+    }
 
     fun exportCurrentConfigAsThemeJson(
         config: DxConfig,
