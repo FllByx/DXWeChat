@@ -54,6 +54,62 @@ internal object GlobalBgHomeChromeEngine {
     @Volatile private var viewPagerGetPageMargin: Method? = null
     @Volatile private var bottomTabGetCurIdx: Method? = null
 
+    private val taskBarFakeHeaderCache: MutableMap<ViewGroup, WeakReference<ViewGroup>> =
+        Collections.synchronizedMap(WeakHashMap())
+
+    internal fun enforceTaskBarFakeActionBarHidden(decor: ViewGroup?, taskBarRoot: ViewGroup) {
+        var stripHost = taskBarFakeHeaderCache[taskBarRoot]?.get()?.takeIf { it.isAttachedToWindow }
+        if (stripHost == null) {
+            fun findTaskBarBottom(v: View, depth: Int): View? {
+                if (depth > 8) return null
+                if (v.javaClass.name.endsWith("TaskBarBottomView")) return v
+                if (v is ViewGroup && !v.javaClass.name.endsWith("AppBrandDesktopContainerView")) {
+                    for (i in 0 until v.childCount) {
+                        val hit = findTaskBarBottom(v.getChildAt(i) ?: continue, depth + 1)
+                        if (hit != null) return hit
+                    }
+                }
+                return null
+            }
+            val bottomView = findTaskBarBottom(taskBarRoot, 0) ?: return
+            val innerWrap = bottomView.parent as? ViewGroup ?: return
+            if (innerWrap === taskBarRoot) return
+            val outerWrap = (innerWrap.parent as? FrameLayout)?.takeIf {
+                it !== taskBarRoot && it.childCount == 1
+            }
+            stripHost = outerWrap ?: innerWrap
+            taskBarFakeHeaderCache[taskBarRoot] = WeakReference(stripHost)
+        }
+
+        fun lockHiddenNode(v: View, register: Boolean) {
+            if (v.alpha != 0f) {
+                GlobalBgViewStylist.hidePureBackdropView(v)
+            }
+            if (v.visibility == View.VISIBLE) {
+                v.visibility = View.INVISIBLE
+            }
+            if (v.background != null && v.background !is TransparentSentinelDrawable) {
+                GlobalBgViewStylist.setSentinelBg(v, Color.TRANSPARENT)
+            }
+            if (register && decor != null) {
+                GlobalBgFeature.registerBarForDecor(decor, v, GlobalBgFeature.BAR_KIND_HIDDEN)
+            }
+        }
+
+        val needsRegister = stripHost.getTag(GlobalBgFeature.TAG_KEY_ORIG_ALPHA) == null
+        lockHiddenNode(stripHost, register = needsRegister)
+        for (i in 0 until stripHost.childCount) {
+            val c = stripHost.getChildAt(i) ?: continue
+            lockHiddenNode(c, register = needsRegister)
+            if (c is ViewGroup) {
+                for (j in 0 until c.childCount) {
+                    val gc = c.getChildAt(j) ?: continue
+                    lockHiddenNode(gc, register = needsRegister)
+                }
+            }
+        }
+    }
+
     internal fun styleTaskBarContainer(decor: ViewGroup, root: View, isNight: Boolean, dp: Float) {
         val scheme = GlobalBgWallpaperStore.currentMonetIfSolid(root.context)
         val primaryInk = scheme?.onSurface ?: if (isNight) 0xFFF3F4F6.toInt() else 0xFF0A1428.toInt()
@@ -146,6 +202,7 @@ internal object GlobalBgHomeChromeEngine {
             GlobalBgFeature.navStateByDecor.computeIfAbsent(decor) { FloatingNavState() }.taskBarContainerRef = WeakReference(root)
             relocateHomeTopPlusButton(decor, root, isTaskBar = true)
             hideHomeNativeHeaderText(decor, root)
+            enforceTaskBarFakeActionBarHidden(decor, root)
         }
     }
 
@@ -259,7 +316,7 @@ internal object GlobalBgHomeChromeEngine {
 
     private fun hideHomeNativeHeaderText(decor: ViewGroup, barRoot: ViewGroup) {
         fun walk(node: View, d: Int) {
-            if (d > 8) return
+            if (d > 12) return
             if (node is TextView) {
                 val t = node.text?.toString()?.trim().orEmpty()
                 val isHomeTitle = t.equals("WeChat", ignoreCase = true) ||
@@ -3075,6 +3132,13 @@ internal object GlobalBgHomeChromeEngine {
             try {
                 val vg = convRef.get() ?: return@addOnPreDrawListener true
                 if (!vg.isAttachedToWindow || !vg.isShown) return@addOnPreDrawListener true
+                if (vg is ListView && vg.childCount > 0) {
+                    val c0TaskBar = vg.getChildAt(0)
+
+                    if (c0TaskBar is ViewGroup && c0TaskBar.javaClass.name.contains("TaskBar")) {
+                        enforceTaskBarFakeActionBarHidden(vg.rootView as? ViewGroup, c0TaskBar)
+                    }
+                }
                 if (!isHomeFilterBarActiveNow(GlobalBgFeature.lastConfig)) return@addOnPreDrawListener true
                 val curFirstPos: Int
                 val curC0Top: Int
@@ -3133,6 +3197,12 @@ internal object GlobalBgHomeChromeEngine {
         dp: Float,
         updateClip: Boolean
     ): FilterBarScrollLayout {
+        if (convList is ListView && convList.childCount > 0) {
+            val c0 = convList.getChildAt(0)
+            if (c0 is ViewGroup && c0.javaClass.name.contains("TaskBar")) {
+                enforceTaskBarFakeActionBarHidden(decor, c0)
+            }
+        }
         val scrollLayout = resolveFilterBarScrollLayout(decor, state, dp, convListOverride = convList)
         state.convListScrollPx = scrollLayout.scrollPx
         val filterBar = state.filterBarRef.get()

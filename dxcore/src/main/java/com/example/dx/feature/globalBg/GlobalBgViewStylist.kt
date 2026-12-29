@@ -1274,7 +1274,9 @@ internal object GlobalBgViewStylist {
                     child.minimumHeight = 0
                     child.setTag(GlobalBgFeature.TAG_KEY_ROW_STYLE_SIG, null)
                 }
-                if (child.height > 0 && !child.javaClass.name.contains("TaskBar")) {
+                if (child is ViewGroup && child.javaClass.name.contains("TaskBar")) {
+                    GlobalBgHomeChromeEngine.enforceTaskBarFakeActionBarHidden(child.rootView as? ViewGroup, child)
+                } else if (child.height > 0) {
                     clearRowSubtree(child, isNight, dp, depth = 0)
                 }
             } else if (isConvList && (child.javaClass.name.endsWith("ConversationFolderItemView") ||
